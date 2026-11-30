@@ -35,6 +35,7 @@ GUIDE_MODE = os.environ.get("GUIDE_MODE", "").lower()     # "pro" (Claude Code, 
 CC_MODEL = os.environ.get("GUIDE_CC_MODEL", "sonnet")        # Pro mode model alias: opus / sonnet (faster)
 MODEL = os.environ.get("GUIDE_MODEL", "claude-opus-5-5")   # API mode model
 EFFORT = os.environ.get("GUIDE_EFFORT", "medium")             # low = faster, medium/high = more careful
+OWN_LOGIN = os.environ.get("GUIDE_OWN_LOGIN", "1") != "0"  # 1 = your own Claude sign-in, skipping any API proxy in Claude Code settings
 WHISPER_MODEL = os.environ.get("GUIDE_WHISPER", "base")    # tiny / base / small (small = better accents, slower)
 VOICE_OUT = os.environ.get("GUIDE_VOICE", "1") != "0"      # 0 = no spoken answers
 TTS_VOICE = os.environ.get("GUIDE_TTS_VOICE", "en-US-AndrewMultilingualNeural")  # or en-US-AvaMultilingualNeural, en-GB-RyanNeural
@@ -475,6 +476,20 @@ class ProBrain:
         self.spare = None
         self.turns = 0
         self.lock = threading.Lock()
+        # Use your own Claude Pro/Max sign-in (saved by /login), even if Claude Code's settings
+        # send it through another API address. That's both faster and on your subscription.
+        self.env, self.extra, self.login = None, [], "Claude Code settings"
+        cred = os.path.join(os.path.expanduser("~"), ".claude", ".credentials.json")
+        if OWN_LOGIN and os.path.exists(cred):
+            try:
+                with open(cred, encoding="utf-8") as f:
+                    oauth = json.load(f).get("claudeAiOauth") or {}
+            except (OSError, ValueError):
+                oauth = {}
+            if oauth:
+                self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("ANTHROPIC", "CLAUDE"))}
+                self.extra = ["--setting-sources", "project,local"]
+                self.login = f"your Claude {oauth.get('subscriptionType') or ''} sign-in".replace("  ", " ")
 
     def _start(self, size):
         W, H = size
@@ -486,7 +501,8 @@ class ProBrain:
                "--effort", EFFORT]
         if CC_MODEL:
             cmd += ["--model", CC_MODEL]
-        return subprocess.Popen(cmd, cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        cmd += self.extra
+        return subprocess.Popen(cmd, cwd=HERE, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                                 creationflags=subprocess.CREATE_NO_WINDOW)
 
@@ -572,6 +588,19 @@ class ProBrain:
 
         if result.get("is_error"):
             msg = str(result.get("result", ""))
+            global CC_MODEL
+            if "access to model" in msg.lower() and CC_MODEL != "opus" and not getattr(self, "_retried", False):
+                log(f"  ({CC_MODEL} isn't allowed on this login - switching to opus)")
+                CC_MODEL = "opus"
+                with self.lock:
+                    self._kill(self.proc)
+                    self._kill(self.spare)
+                    self.proc = self.spare = None
+                self._retried = True
+                try:
+                    return self.ask(question, png, size)
+                finally:
+                    self._retried = False
             self.reset()
             if "login" in msg.lower():
                 return {"say": "Claude Code isn't logged in. Open a command window, type claude, then slash login.",
@@ -1248,7 +1277,8 @@ class App:
         keyboard.add_hotkey(KEY_DO, lambda: threading.Thread(target=self.do_step, daemon=True).start())
         mouse.Listener(on_click=self.on_click, daemon=True).start()
         log(__doc__.split("Run:")[0].strip())
-        log(f"\nModel: {CC_MODEL or MODEL}  effort: {EFFORT}  voice: {'on' if VOICE_OUT else 'off'}\n")
+        login = getattr(self.brain, "login", "API key")
+        log(f"\nModel: {CC_MODEL or MODEL}  effort: {EFFORT}  login: {login}  voice: {'on' if VOICE_OUT else 'off'}\n")
         self.speaker.warm_up()
         threading.Thread(target=self.recorder.load, daemon=True).start()
         if hasattr(self.brain, "prepare"):

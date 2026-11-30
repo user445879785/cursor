@@ -55,7 +55,11 @@ analysis. Add your own notes there; plain text is fine.
 
 ## Settings (environment variables, optional)
 - `GUIDE_CC_MODEL` = Pro mode model: `sonnet` (default, fastest) or `opus`
-- `GUIDE_EFFORT` = `medium` (default, ~2–3 s with Sonnet) / `low` / `high` (slower, more careful)
+  (if a model isn't allowed on your login it switches to opus by itself)
+- `GUIDE_EFFORT` = `medium` (default) / `low` (faster) / `high` (slower, more careful)
+- `GUIDE_OWN_LOGIN` = `1` (default): use your own Claude sign-in from `/login`, even if
+  Claude Code's settings point to another API address (faster, on your subscription).
+  `0` = use whatever Claude Code's settings say.
 - `GUIDE_WHISPER` = `tiny` / `base` (default) / `small` (better with accents, slower)
 - `GUIDE_VOICE` = `0` to turn spoken answers off
 - `GUIDE_KOKORO_VOICE` = local voice: `am_michael` (default), `am_adam`, `af_heart`, `bm_george`...
