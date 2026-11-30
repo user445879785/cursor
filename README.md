@@ -11,7 +11,7 @@ should click. You click; the circles don't block your mouse.
    Claude account. Close it with `/exit`.
 2. That's it. Screen Guide calls Claude Code in the background (`claude -p`) with only
    a short prompt and the file-reading tool, so each question uses little of your limit.
-   Answers take about 5–15 s.
+   Answers take about 5–8 s.
 
 **API mode (optional, faster, pay-per-use):** put an API key from
 https://console.anthropic.com in a file `api_key.txt` in this folder (it's in `.gitignore`).
@@ -22,22 +22,30 @@ Double-click `run.bat`.
 
 | Key | What it does |
 |---|---|
-| **F9** | Start talking. Press **F9** again to send. |
-| **F7** | "I did it, what's next?" (new screenshot, same task) |
+| **Hold F9** | Talk while holding it; release to send. |
+| *(click the red circle)* | It sees you clicked, ticks the step green and looks at the new screen by itself. |
+| **F6** | Do the current step for me (it clicks / double-clicks / right-clicks / types in your place). |
+| **F10** | Wrong! Look again and try something else. |
+| **F7** | "What's next?" by hand (rarely needed now) |
 | **F8** | Clear circles / stop the voice |
 | Type in the black window + Enter | Ask by typing instead |
-| Empty Enter | Same as F7 |
 | `new` | Forget the current task, start a new one |
 | `q` | Quit |
 
-Red circle = click this first. Orange = next steps on the same screen.
-Circles vanish after 25 s.
+Circles are numbered 1, 2, 3 (max 3, and only when they're all on screen at once).
+Red = do this now, orange = after that, green ✓ = done. A big yellow arrow glides to the
+current circle. For a "Type ..." step, click the field, type, and press Enter to move on.
 
-`run.bat --demo` draws test circles at your mouse without using the API.
+`run.bat --demo` draws two test circles near your mouse: click them to see them tick off.
+
+## Software notes
+Files in `knowledge/` are given to Claude with every question (verified procedures, so it
+doesn't guess). `knowledge/advance_design.md` covers levels/systems, elements, loads and
+analysis. Add your own notes there; plain text is fine.
 
 ## Settings (environment variables, optional)
-- `GUIDE_CC_MODEL` = Pro mode model, e.g. `sonnet` (faster, lighter on limits) or `opus`
-- `GUIDE_EFFORT` = `low` (faster) / `medium` (default) / `high` (more careful)
+- `GUIDE_CC_MODEL` = Pro mode model: `opus` (default) or `sonnet` (faster, lighter on limits)
+- `GUIDE_EFFORT` = `low` (default, ~5–8 s) / `medium` / `high` (slower, more careful)
 - `GUIDE_WHISPER` = `tiny` / `base` (default) / `small` (better with accents, slower)
 - `GUIDE_VOICE` = `0` to turn spoken answers off
 - `GUIDE_TTS_VOICE` = Microsoft neural voice name. Default `en-US-AndrewMultilingualNeural`;
@@ -45,9 +53,10 @@ Circles vanish after 25 s.
 - `GUIDE_TTS_RATE` = speaking speed, e.g. `+0%`, `+15%` (default `+5%`)
 
 ## Voice
-- Answers use a natural Microsoft neural voice (needs internet, about 1 s to start).
-  If it's unreachable for 8 s, it falls back to the built-in Windows voice.
-- It never talks over you: it only answers after you press F9 the second time,
+- Answers use a natural Microsoft neural voice (needs internet, usually ~1.5 s to start).
+  That service is sometimes slow (10 s); it then asks twice and plays whichever comes first.
+  There is no robotic fallback: if the voice can't be reached, you just read the text.
+- Always English. It never talks over you: it only answers after you release F9,
   and pressing F9 (to talk again) or F8 cuts it off instantly.
 
 ## Cost
