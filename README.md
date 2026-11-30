@@ -32,21 +32,34 @@ Double-click `run.bat`.
 | Key | What it does |
 |---|---|
 | **Hold F9** | Talk while holding it (your words appear live on screen); release to send. |
-| *(click the pointer)* | Ticks the step green and shows the next one at once (~1 s, no thinking). |
+| *(click the circle)* | Soft tick, green ✓, and the next step comes ~0.1–0.4 s later. |
+| **F1** | Tutorial mode on/off: it explains each step (what it does and why) and clicks / types it for you. Start with it on: `run.bat --tutorial`. |
 | **F6** | Do the current step for me (it clicks / double-clicks / right-clicks / types in your place). |
 | **F10** | Wrong! Look again and try something else. |
-| **F7** | "What's next?" by hand (rarely needed now) |
+| **F7** | "What's next?" by hand. When a task is finished, F7 = do the next task it suggested. |
 | **F8** | Clear circles / stop the voice |
 | Type in the black window + Enter | Ask by typing instead |
 | `new` | Forget the current task, start a new one |
 | `q` | Quit |
 
-Pointers are numbered 1, 2, 3 (max 3, only when they're all on screen at once):
-pink = do this now, then blue, then purple; green ✓ = done. The current pointer glides
-over from your mouse. The whole plan is listed bottom-right and ticks off as you go.
-For a "Type ..." step, click the field, type, and press Enter to move on.
+How a step goes:
+1. While Claude thinks, your cursor shows "thinking" with a seconds counter. Step 1 appears
+   as soon as Claude has written it (~2 s), before the rest of the plan is done.
+2. While it speaks the step (just the button name), only the pointer moves: it glides from
+   the last step to the next one.
+3. When it stops speaking, the circle appears. Clicks before that are ignored, and so are
+   clicks away from the circle.
+4. You click it: tick, then the next step. A faded dashed marker already shows the step
+   after, and "Step 3 of 9" sits bottom-right.
+5. For a "Type ..." step, click the field, type, and press Enter to move on.
+6. At the end it says "Done" and suggests the next task (F7 to do it).
 
-`run.bat --demo` draws two test circles near your mouse: click them to see them tick off.
+While it speaks, it works in the background: it finds the next button on screen, prepares
+the next lines of speech, and if the screen no longer matches the plan it re-plans.
+Paths that worked are kept per app in `learned.json` (not uploaded) and given back to
+Claude the next time you ask something similar.
+
+`run.bat --demo` shows a short 3-step demo near your mouse.
 
 ## Software notes
 Files in `knowledge/` are given to Claude with every question (verified procedures, so it
@@ -77,7 +90,7 @@ analysis. Add your own notes there; plain text is fine.
   and pressing F9 (to talk again) or F8 cuts it off instantly.
 
 ## Cost
-A screenshot is only sent when you press F9/F7 or type, never in the background.
+A screenshot is only sent when you ask (F9/F7/typing), or when the screen stops matching the plan mid-task.
 Your token use for each answer is printed in the window. Old screenshots are not
 re-sent; only the text of the last 6 exchanges is kept.
 

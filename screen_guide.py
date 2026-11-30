@@ -7,8 +7,9 @@ Hotkeys (global, work while any app is focused):
   F6   do the current step for me (it clicks / types in your place)
   F10  wrong! (look again and try something else)
   F7   "what's next?" (new screenshot) - usually not needed: clicking the
-       red circle moves on by itself
+       circle moves on by itself. When a task is done, F7 = do the suggested next task
   F8   clear the circles / stop talking
+  F1   tutorial mode on/off: it explains each step AND clicks / types it for you
 In this CMD window you can also TYPE a question and press Enter.
 Empty Enter = same as F7. Type  new  for a new task,  q  to quit.
 
@@ -42,7 +43,7 @@ TTS_VOICE = os.environ.get("GUIDE_TTS_VOICE", "en-US-AndrewMultilingualNeural") 
 TTS_RATE = os.environ.get("GUIDE_TTS_RATE", "+5%")
 KOKORO_VOICE = os.environ.get("GUIDE_KOKORO_VOICE", "am_michael")  # local voice: am_michael, am_adam, af_heart, bm_george...
 KOKORO_SPEED = float(os.environ.get("GUIDE_KOKORO_SPEED", "1.05"))
-KEY_TALK, KEY_NEXT, KEY_CLEAR, KEY_DO, KEY_WRONG = "f9", "f7", "f8", "f6", "f10"
+KEY_TALK, KEY_NEXT, KEY_CLEAR, KEY_DO, KEY_WRONG, KEY_TUTOR = "f9", "f7", "f8", "f6", "f10", "f1"
 CLICK_RADIUS = 45          # a click this close (px) to a circle counts as "clicked it"
 OVERLAY_SECONDS = 90        # circles disappear after this long
 HISTORY_TURNS = 6           # how many earlier Q/A pairs Claude remembers (text only, no old images)
@@ -189,13 +190,17 @@ class Recorder:
 class Speaker:
     """Voice out. Main voice: Kokoro, a natural neural voice that runs on this PC (offline,
     no waiting on a server). It speaks phrase by phrase so the first words come in ~1 s.
-    If Kokoro isn't installed, uses the Microsoft online neural voice. Never a robotic voice.
-    It only speaks AFTER you've sent your question, and pressing F9/F8 cuts it off."""
+    Step labels are made ahead of time (prepare) while you're still on the step before, so
+    they start the instant they're needed. If Kokoro isn't installed, uses the Microsoft
+    online neural voice. Never a robotic voice."""
 
     def __init__(self):
         self.gen = 0          # bumps on every stop/say so stale audio never plays
         self.kokoro = None
         self._load_lock = threading.Lock()
+        self._make_lock = threading.Lock()
+        self.cache = {}       # text -> (audio, sample rate)
+        self._tick = None
 
     # ---- control ----
     def stop(self):
@@ -206,17 +211,73 @@ class Speaker:
         except Exception:
             pass
 
-    def say(self, text):
+    def say(self, text, on_done=None):
+        """Speak text; on_done() runs when it has finished (or was cut off)."""
         if not VOICE_OUT or not text:
+            if on_done:
+                threading.Timer(0.6, on_done).start()
             return
         self.stop()
         gen = self.gen
-        threading.Thread(target=self._speak, args=(text, gen), daemon=True).start()
+        threading.Thread(target=self._speak, args=(text, gen, on_done), daemon=True).start()
 
     def warm_up(self):
         """Load the local voice at startup (takes ~2 s) so the first answer speaks at once."""
         if VOICE_OUT:
             threading.Thread(target=self._load_kokoro, daemon=True).start()
+
+    def prepare(self, *texts):
+        """Make these lines in the background so they play with no delay later."""
+        if VOICE_OUT:
+            threading.Thread(target=lambda: [self.make(t) for t in texts if t], daemon=True).start()
+
+    def make(self, text):
+        """Make every phrase of a line now (cached)."""
+        for p in self._phrases(text):
+            self.clip(p)
+
+    def clip(self, text):
+        """(audio, rate) for one phrase, from the cache or made now. None if no local voice."""
+        if not VOICE_OUT or not text:
+            return None
+        if text in self.cache:
+            return self.cache[text]
+        k = self._load_kokoro()
+        if k is None:
+            return None
+        try:
+            with self._make_lock:
+                if text in self.cache:
+                    return self.cache[text]
+                audio, sr = k.create(text, voice=KOKORO_VOICE, speed=KOKORO_SPEED, lang="en-us")
+        except Exception as e:
+            log(f"  (voice error: {e.__class__.__name__})")
+            return None
+        if len(self.cache) > 60:
+            self.cache.clear()
+        self.cache[text] = (audio, sr)
+        return audio, sr
+
+    def length(self, text):
+        """Seconds the line takes, if it's already made; else None."""
+        clips = [self.cache.get(p) for p in self._phrases(text or "")]
+        if not clips or None in clips:
+            return None
+        return sum(len(a) / sr for a, sr in clips)
+
+    def tick(self):
+        """Short soft click sound: your click was accepted."""
+        if not VOICE_OUT:
+            return
+        try:
+            import numpy as np
+            import sounddevice as sd
+            if self._tick is None:
+                t = np.arange(int(24000 * 0.07)) / 24000
+                self._tick = (0.18 * np.sin(2 * np.pi * 1320 * t) * np.exp(-t * 60)).astype(np.float32)
+            sd.play(self._tick, 24000)
+        except Exception:
+            pass
 
     # ---- local voice (Kokoro) ----
     def _load_kokoro(self):
@@ -247,32 +308,33 @@ class Speaker:
                 out.append(p)
         return [p for p in out if p]
 
-    def _speak(self, text, gen):
-        k = self._load_kokoro()
-        if k is None:
-            return self._online(text, gen)
-        import sounddevice as sd
-        q = queue.Queue()
+    def _speak(self, text, gen, on_done):
+        try:
+            if self._load_kokoro() is None:
+                return self._online(text, gen)
+            import sounddevice as sd
+            q = queue.Queue()
 
-        def make():
-            for p in self._phrases(text):
-                if gen != self.gen:
-                    break
-                try:
-                    audio, sr = k.create(p, voice=KOKORO_VOICE, speed=KOKORO_SPEED, lang="en-us")
-                    q.put((audio, sr))
-                except Exception as e:
-                    log(f"  (voice error: {e.__class__.__name__})")
-                    break
-            q.put(None)
+            def make():
+                for p in self._phrases(text):
+                    if gen != self.gen:
+                        break
+                    c = self.clip(p)
+                    if c is None:
+                        break
+                    q.put(c)
+                q.put(None)
 
-        threading.Thread(target=make, daemon=True).start()
-        while True:
-            item = q.get()
-            if item is None or gen != self.gen:
-                return
-            sd.play(item[0], item[1])
-            sd.wait()
+            threading.Thread(target=make, daemon=True).start()
+            while True:
+                item = q.get()
+                if item is None or gen != self.gen:
+                    return
+                sd.play(item[0], item[1])
+                sd.wait()
+        finally:
+            if on_done:
+                on_done()
 
     # ---- online voice (Microsoft edge-tts), only if Kokoro is missing ----
     @staticmethod
@@ -306,6 +368,7 @@ class Speaker:
             if gen != self.gen or not parts:
                 return
             sd.play(np.concatenate(parts), 24000)
+            sd.wait()
         except Exception as e:
             if gen == self.gen:
                 log(f"  (voice service didn't answer: {e.__class__.__name__} - read the text above)")
@@ -349,7 +412,9 @@ right-click Structure and create a subsystem." No coordinates, no markdown.
 sending them to a random button. Never invent buttons. If the software can't do it, say so.
 - If the user says your last step was wrong, don't repeat it; look again and try another way.
 - If the task is finished, set done=true and steps=[].
+- "next_task" = the logical next thing they will probably want after this task, as a short instruction in English (e.g. "Check the axial loads in the results table"), or "" if nothing obvious.
 - For typing, make the field its own step with the label "Type <exact text>" and the field's label as target.
+- "why" = "" normally. Only when the message says TUTORIAL MODE: one short spoken sentence per step that teaches what this step does or why it is needed (e.g. "This opens the load case settings."), in English.
 """
 
 
@@ -385,16 +450,63 @@ SCHEMA = {
                     "visible": {"type": "boolean"},
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
+                    "why": {"type": "string"},
                 },
-                "required": ["label", "target", "kind", "changes_screen", "visible", "x", "y"],
+                "required": ["label", "target", "kind", "changes_screen", "visible", "x", "y", "why"],
                 "additionalProperties": False,
             },
         },
         "done": {"type": "boolean"},
+        "next_task": {"type": "string"},
     },
-    "required": ["say", "steps", "done"],
+    "required": ["say", "steps", "done", "next_task"],
     "additionalProperties": False,
 }
+
+
+def _partial_plan(buf):
+    """From the JSON Claude has written so far: the "say" text (once complete) and the
+    steps that are already complete. Lets step 1 show before the whole plan is done."""
+    import re
+    say = None
+    m = re.search(r'"say"\s*:\s*"((?:[^"\\]|\\.)*)"', buf)
+    if m:
+        try:
+            say = json.loads('"' + m.group(1) + '"')
+        except ValueError:
+            pass
+    steps = []
+    k = buf.find('"steps"')
+    k = buf.find("[", k) if k >= 0 else -1
+    if k < 0:
+        return say, steps
+    depth, start, ins, esc = 0, None, False, False
+    for idx in range(k + 1, len(buf)):
+        ch = buf[idx]
+        if ins:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                ins = False
+        elif ch == '"':
+            ins = True
+        elif ch == "{":
+            if depth == 0:
+                start = idx
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and start is not None:
+                try:
+                    steps.append(json.loads(buf[start:idx + 1]))
+                except ValueError:
+                    pass
+                start = None
+        elif ch == "]" and depth == 0:
+            break
+    return say, steps
 
 
 class Brain:
@@ -409,7 +521,7 @@ class Brain:
         self.anthropic = anthropic
         self.history = []   # text-only past turns
 
-    def ask(self, question, png, size):
+    def ask(self, question, png, size, on_partial=None):
         W, H = size
         img = {"type": "image", "source": {"type": "base64", "media_type": "image/png",
                                             "data": base64.standard_b64encode(png).decode()}}
@@ -494,7 +606,7 @@ class ProBrain:
     def _start(self, size):
         W, H = size
         cmd = [self.exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-               "--verbose",
+               "--verbose", "--include-partial-messages",
                "--system-prompt", SYSTEM.format(W=W, H=H),
                "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
                "--json-schema", json.dumps(SCHEMA),
@@ -536,7 +648,7 @@ class ProBrain:
         self.turns = 0
         return self.proc
 
-    def ask(self, question, png, size):
+    def ask(self, question, png, size, on_partial=None):
         with self.lock:
             if self.turns >= self.MAX_TURNS_PER_TASK:
                 self._kill(self.proc)
@@ -558,10 +670,26 @@ class ProBrain:
             result, box = None, {}
 
             def read():
+                buf, sent = "", 0
                 for line in p.stdout:
                     try:
                         ev = json.loads(line)
                     except json.JSONDecodeError:
+                        continue
+                    if ev.get("type") == "stream_event":     # the plan as it's being written
+                        e = ev.get("event", {})
+                        if e.get("type") == "content_block_start":
+                            buf, sent = "", 0
+                        d = e.get("delta") or {}
+                        if on_partial and d.get("type") == "input_json_delta":
+                            buf += d.get("partial_json", "")
+                            say, steps = _partial_plan(buf)
+                            if say and len(steps) > sent:
+                                sent = len(steps)
+                                try:
+                                    on_partial(say, steps)
+                                except Exception as ex:
+                                    log(f"  (early step error: {ex!r})")
                         continue
                     if ev.get("type") == "result":
                         box["r"] = ev
@@ -598,7 +726,7 @@ class ProBrain:
                     self.proc = self.spare = None
                 self._retried = True
                 try:
-                    return self.ask(question, png, size)
+                    return self.ask(question, png, size, on_partial)
                 finally:
                     self._retried = False
             self.reset()
@@ -652,9 +780,15 @@ WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x80, 0x8000000
 
 
 class Overlay:
-    """Steps are dicts {x, y, label, done} in REAL pixels relative to the monitor."""
+    """One step at a time. While the step is spoken, a pointer glides to it; when the voice
+    stops, a circle appears there and only then does your click count. The step after it is
+    shown faded if it's already on screen. Positions are REAL pixels relative to the monitor.
+    The overlay is left out of screenshots, so it can stay up while Claude looks."""
 
     ARROW = [(0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12)]   # mouse-pointer shape
+    STEP_COLORS = ["#e8457c", "#4f7cff", "#a855f7"]      # pink, blue, purple (never green: green = done)
+    DONE_COLOR = "#22c55e"
+    FADED = "#6b7280"
 
     def __init__(self, root):
         self.root = root
@@ -671,13 +805,39 @@ class Overlay:
         style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         ctypes.windll.user32.SetWindowLongW(
             hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        # keep the overlay out of screenshots (Windows 10 2004+), so Claude never sees our pointers
+        self.invisible_to_capture = bool(ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x11))
         self.hide_job = None
         self.anim_job = None
-        self.pulse = 0
-        self.mon, self.steps, self.status = None, [], None
-        self.plan = []                 # whole task as [(label, "done"/"now"/"todo")]
-        self.status_t0 = 0
-        self.arrow_from, self.arrow_t0, self.arrow_tip = None, 0, None
+        self.visible = False
+        self.mon = None
+        self._reset()
+
+    def _reset(self):
+        self.cur = None             # {"x","y","label","color"} step being shown
+        self.armed = False          # circle shown: your click counts now
+        self.glide = (None, 0, 1.0)  # (from (x,y), start time, seconds)
+        self.tip = None             # where the pointer is drawn now
+        self.nxt = None             # faded next step {"x","y","label"} or None
+        self.flash = None           # (x, y, t0): green check where you just clicked
+        self.counter = ""           # "Step 3 of 9 · next: ..."
+        self.status, self.status_t0 = None, 0
+        self.thinking = False
+
+    # ---- control (Tk thread only) ----
+    def _open(self, mon):
+        if self.mon != mon or not self.visible:
+            self.win.geometry(f"{mon['width']}x{mon['height']}+{mon['left']}+{mon['top']}")
+        self.mon = mon
+        if not self.visible:
+            self.win.deiconify()
+            self.win.attributes("-topmost", True)
+            self.visible = True
+        if not self.anim_job:
+            self._draw()
+        if self.hide_job:
+            self.root.after_cancel(self.hide_job)
+        self.hide_job = self.root.after(OVERLAY_SECONDS * 1000, self.hide)
 
     def hide(self):
         if self.anim_job:
@@ -685,42 +845,40 @@ class Overlay:
             self.anim_job = None
         self.canvas.delete("all")
         self.win.withdraw()
-        self.steps, self.status, self.plan = [], None, []
+        self.visible = False
+        self._reset()
 
-    def show(self, mon, steps, status=None, arrow_from=None, plan=None):
-        self.hide()
-        self.plan = plan or []
-        self.win.geometry(f"{mon['width']}x{mon['height']}+{mon['left']}+{mon['top']}")
-        self.mon, self.steps, self.status = mon, [dict(s) for s in steps], status
-        self.status_t0 = time.time()
-        self.arrow_from, self.arrow_t0, self.arrow_tip = arrow_from, time.time(), None
-        self.win.deiconify()
-        self.win.attributes("-topmost", True)
-        self._draw()
-        if self.hide_job:
-            self.root.after_cancel(self.hide_job)
-        self.hide_job = self.root.after(OVERLAY_SECONDS * 1000, self.hide)
+    def present(self, mon, cur, nxt, counter, glide_from, seconds):
+        """Glide a pointer to cur over `seconds` (while it's spoken). No circle yet."""
+        self._open(mon)
+        self.cur, self.nxt, self.counter, self.armed = dict(cur), nxt, counter, False
+        self.glide = (glide_from or (cur["x"], cur["y"]), time.time(), max(0.35, seconds))
+        self.status, self.thinking = None, False
 
-    def update_steps(self, steps):
-        """Steps got ticked off: redraw, and glide the arrow on to the next circle."""
-        if not self.mon:
-            return
-        self.arrow_from, self.arrow_t0 = self.arrow_tip, time.time()
-        self.steps = [dict(s) for s in steps]
+    def arm(self):
+        self.armed = True
 
-    def status_only(self, mon, text):
-        self.show(mon, [], status=text)
+    def accepted(self):
+        """Your click hit it: green check there; pointer stays to glide on to the next step."""
+        if self.cur:
+            self.flash = (self.cur["x"], self.cur["y"], time.time())
+        self.cur, self.armed, self.nxt = None, False, None
 
-    def set_plan(self, plan):
-        self.plan = plan
+    def set_next(self, nxt):
+        self.nxt = nxt
 
-    def set_status(self, text):
-        """Change the status line (keeps the circles) and restart its seconds counter."""
+    def status_only(self, mon, text, thinking=False):
+        self._open(mon)
+        self.cur, self.nxt, self.armed, self.counter = None, None, False, ""
+        self.status, self.status_t0, self.thinking = text, time.time(), thinking
+
+    def set_status(self, text, thinking=None):
+        """Change the status line (keeps the step) and restart its seconds counter."""
         self.status, self.status_t0 = text, time.time()
+        if thinking is not None:
+            self.thinking = thinking
 
-    STEP_COLORS = ["#e8457c", "#4f7cff", "#a855f7"]      # 1 pink, 2 blue, 3 purple (never green: green = done)
-    DONE_COLOR = "#22c55e"
-
+    # ---- drawing ----
     @staticmethod
     def _pill(c, x0, y0, x1, y1, fill):
         r = (y1 - y0) / 2
@@ -732,68 +890,78 @@ class Overlay:
         pts = [v for (ax, ay) in self.ARROW for v in (tip[0] + ax * k, tip[1] + ay * k)]
         c.create_polygon(pts, fill=col, outline="white", width=2, joinstyle="round")
 
+    def _tag(self, c, tip, text, col, size, k, W, H):
+        t = c.create_text(0, 0, text=text, anchor="nw", fill="white", font=("Segoe UI", size, "bold"))
+        x1, y1, x2, y2 = c.bbox(t)
+        tw, th = x2 - x1, y2 - y1
+        px = tip[0] + 14 * k
+        if px + tw + 24 > W:
+            px = tip[0] - tw - 30
+        py = min(max(tip[1] + 20 * k, 4), H - th - 14)
+        c.coords(t, px + 12, py + 5)
+        c.tag_lower(self._pill(c, px, py, px + tw + 24, py + th + 10, col), t)
+
     def _draw(self):
         c = self.canvas
         c.delete("all")
         W, H = self.mon["width"], self.mon["height"]
-        ph = abs((self.pulse % 24) - 12) / 12                 # 0..1 pulse
-        current = next((i for i, s in enumerate(self.steps) if not s.get("done")), None)
-        for i, s in enumerate(self.steps):
-            x, y, label, done = s["x"], s["y"], s["label"], s.get("done")
-            col = self.DONE_COLOR if done else self.STEP_COLORS[i % 3]
-            is_cur = i == current
-            # target ring + dot: exactly where to click
-            r = 16 + (8 * ph if is_cur else 0)
-            c.create_oval(x - r, y - r, x + r, y + r, outline=col, width=4 if is_cur else 2)
-            c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=col, outline="white")
-            # pointer: the current one glides in from your mouse / the previous step
-            tip = (x, y)
-            if is_cur and self.arrow_from:
-                p = min(1.0, (time.time() - self.arrow_t0) / 0.6)
-                p = 1 - (1 - p) ** 3
-                tip = (self.arrow_from[0] + (x - self.arrow_from[0]) * p,
-                       self.arrow_from[1] + (y - self.arrow_from[1]) * p)
-            if is_cur:
-                self.arrow_tip = tip
-            k = 2.0 if is_cur else 1.5
-            self._cursor(c, tip, col, k)
-            # name-tag pill next to the pointer
-            text = ("✓ " if done else f"{i + 1}  ") + label
-            t = c.create_text(0, 0, text=text, anchor="nw", fill="white",
-                              font=("Segoe UI", 13 if is_cur else 11, "bold"))
-            x1, y1, x2, y2 = c.bbox(t)
-            tw, th = x2 - x1, y2 - y1
-            px = tip[0] + 14 * k
-            if px + tw + 24 > W:
-                px = tip[0] - tw - 30
-            py = min(max(tip[1] + 20 * k, 4), H - th - 14)
-            c.coords(t, px + 12, py + 5)
-            bg = self._pill(c, px, py, px + tw + 24, py + th + 10, col)
-            c.tag_lower(bg, t)
+        now = time.time()
+        ph = abs(((now * 25) % 24) - 12) / 12                  # 0..1 pulse
 
-        if self.plan:                                         # the whole plan, bottom-right
-            y = H - 130 - 27 * len(self.plan)
-            for k, (label, state) in enumerate(self.plan):
-                col = {"done": self.DONE_COLOR, "now": self.STEP_COLORS[0]}.get(state, "#3a3a3a")
-                txt = ("\u2713 " if state == "done" else f"{k + 1}.  ") + label
-                t = c.create_text(W - 330, y + 4, text=txt, anchor="nw", fill="white",
-                                  font=("Segoe UI", 10, "bold" if state == "now" else "normal"))
-                bx = c.bbox(t)
-                bg = self._pill(c, W - 342, y, bx[2] + 12, bx[3] + 4, col)
-                c.tag_lower(bg, t)
-                y += 27
+        if self.nxt:                                            # faded: what comes after
+            x, y = self.nxt["x"], self.nxt["y"]
+            c.create_oval(x - 12, y - 12, x + 12, y + 12, outline=self.FADED, width=2, dash=(4, 4))
+            self._tag(c, (x, y), "next: " + self.nxt["label"], self.FADED, 9, 1.0, W, H)
+
+        if self.flash:                                          # you clicked it: green check
+            x, y, t0 = self.flash
+            a = (now - t0) / 0.5
+            if a >= 1:
+                self.flash = None
+            else:
+                r = 14 + 16 * a
+                c.create_oval(x - r, y - r, x + r, y + r, outline=self.DONE_COLOR, width=3)
+                c.create_text(x, y, text="✓", fill=self.DONE_COLOR, font=("Segoe UI", 16, "bold"))
+
+        if self.cur:
+            x, y, col = self.cur["x"], self.cur["y"], self.cur["color"]
+            src, t0, dur = self.glide
+            p = min(1.0, (now - t0) / dur)
+            p = 1 - (1 - p) ** 3                                # ease out
+            tip = (src[0] + (x - src[0]) * p, src[1] + (y - src[1]) * p)
+            if p >= 1 and not self.armed:                       # arrived, still talking: small bob
+                tip = (x, y - 4 * ph)
+            if self.armed:                                      # done talking: click here
+                r = 16 + 8 * ph
+                c.create_oval(x - r, y - r, x + r, y + r, outline=col, width=4)
+                c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=col, outline="white")
+            self.tip = tip
+            self._cursor(c, tip, col, 2.0)
+            self._tag(c, tip, self.cur["label"], col, 13, 2.0, W, H)
+        elif self.thinking:                                     # thinking: pointer by your mouse
+            mx, my = cursor_pos()
+            tip = (mx - self.mon["left"] + 22, my - self.mon["top"] + 22)
+            self.tip = tip
+            self._cursor(c, tip, self.STEP_COLORS[0], 1.4)
+            dots = "•" * (1 + int(now * 3) % 3)
+            self._tag(c, tip, "thinking " + dots, self.STEP_COLORS[0], 10, 1.4, W, H)
+
+        if self.counter:                                        # small: "Step 3 of 9 · next: ..."
+            t = c.create_text(W - 24, H - 60, text=self.counter, anchor="se", fill="white",
+                              font=("Segoe UI", 10, "bold"))
+            x1, y1, x2, y2 = c.bbox(t)
+            c.tag_lower(self._pill(c, x1 - 12, y1 - 4, x2 + 12, y2 + 4, "#1b1b1b"), t)
 
         if self.status:
             text = self.status
             if text.endswith("..."):
-                text += f" {int(time.time() - self.status_t0)}s"
+                text += f" {int(now - self.status_t0)}s"
             t = c.create_text(W // 2, H - 80, text=text, fill="white", font=("Segoe UI", 13, "bold"),
                               width=min(W - 200, 900), justify="center")
             x1, y1, x2, y2 = c.bbox(t)
-            bg = self._pill(c, x1 - 16, y1 - 7, x2 + 16, y2 + 7, "#1b1b1b")
-            c.tag_lower(bg, t)
-        self.pulse += 1
-        self.anim_job = self.root.after(40, self._draw)
+            c.tag_lower(self._pill(c, x1 - 16, y1 - 7, x2 + 16, y2 + 7, "#1b1b1b"), t)
+        self.anim_job = self.root.after(30, self._draw)
+
 
 # --------------------------------------------------------------------------
 # App
@@ -924,6 +1092,81 @@ def _type_text(label):
     return t
 
 
+def foreground_app():
+    """File name of the program in front, e.g. 'advancedesign.exe' ('' if unknown)."""
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        pid = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid.value)   # query limited information
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(520)
+            size = ctypes.c_ulong(520)
+            if ctypes.windll.kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value).lower()
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        pass
+    return ""
+
+
+class Memory:
+    """Paths that worked: when you finish a task, its steps are saved per program
+    (learned.json, stays on this PC). Similar later questions get them as a hint, so
+    Claude repeats what worked instead of guessing."""
+
+    FILE = os.path.join(HERE, "learned.json")
+    STOP = {"the", "and", "how", "what", "with", "for", "can", "you", "want", "need", "show", "where",
+            "this", "that", "into", "from", "have", "make", "then", "them", "they", "your", "please"}
+
+    def __init__(self):
+        try:
+            with open(self.FILE, encoding="utf-8") as f:
+                self.items = json.load(f)
+        except (OSError, ValueError):
+            self.items = []
+
+    @classmethod
+    def _words(cls, text):
+        import re
+        return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2 and w not in cls.STOP}
+
+    def save(self, app, task, plan):
+        if not task or not plan:
+            return
+        steps = [{"label": s["label"], "target": s["target"], "kind": s["kind"]} for s in plan]
+        self.items = [i for i in self.items if not (i["app"] == app and i["task"] == task)]
+        self.items.append({"app": app, "task": task, "steps": steps})
+        self.items = self.items[-200:]
+        try:
+            with open(self.FILE, "w", encoding="utf-8") as f:
+                json.dump(self.items, f, indent=1)
+        except OSError as e:
+            log(f"  (couldn't save learned path: {e})")
+
+    def hint(self, app, question):
+        """Text with up to 3 earlier paths in this program that look like this question."""
+        want = self._words(question)
+        scored = []
+        for i in self.items:
+            if i["app"] != app:
+                continue
+            common = len(want & self._words(i["task"]))
+            if common >= 2 or (common and len(want) <= 2):
+                scored.append((common, i))
+        scored.sort(key=lambda t: -t[0])
+        if not scored:
+            return ""
+        lines = ["\n\nPaths that WORKED before in this program (the user finished them; reuse if they fit):"]
+        for _, i in scored[:3]:
+            path = " > ".join(f"{s['label']} [{s['target']}]" for s in i["steps"])
+            lines.append(f'- "{i["task"]}": {path}')
+        return "\n".join(lines)
+
+
 class App:
     def __init__(self, demo=False):
         self.root = tk.Tk()
@@ -937,13 +1180,22 @@ class App:
         self.mon = current_monitor()
         self.brain = None if demo else make_brain()
         self.lock = threading.Lock()
-        self.steps = []                # current steps, real px relative to self.mon
         self.finder = Finder()
+        self.memory = Memory()
         self.plan = []                 # the whole task from Claude (step dicts)
-        self.plan_gen = 0              # bumps when a new plan arrives
+        self.plan_gen = 0              # bumps when a plan is replaced / cleared
+        self.streaming = False         # Claude is still writing the plan
         self.shot_valid = False        # Claude's coordinates still match the screen
+        self.cur = None                # index of the step shown now
+        self.armed = False             # its circle is up: clicks count
+        self.token = 0                 # bumps on every new step shown
+        self.prefound = {}             # step index -> position found ahead of time
+        self.replan = None             # threading.Event while a background re-plan runs
         self.wait_enter = False        # a Type step was clicked: move on when you press Enter
         self.ignore_clicks_until = 0
+        self.task, self.task_app = "", ""
+        self.offer = ""                # next task Claude suggested when this one finished
+        self.tutorial = "--tutorial" in sys.argv   # F1: explain + click for you
         self.root.after(50, self._pump)
 
     # ---- thread helpers ----
@@ -965,131 +1217,239 @@ class App:
             pass
         self.root.after(30, self._pump)
 
-    def _set_steps(self, steps):
+    def _stop_steps(self):
         with self.lock:
-            self.steps = steps
-            self.wait_enter = False
+            self.plan_gen += 1
+            self.token += 1
+            self.cur, self.armed, self.wait_enter = None, False, False
+            self.prefound = {}
 
-    # ---- the plan: Claude thinks once, the next steps are found on screen ----
-    def _plan_view(self):
-        cur = next((i for i, s in enumerate(self.plan) if not s["done"]), None)
-        return [(s["label"], "done" if s["done"] else ("now" if i == cur else "todo"))
-                for i, s in enumerate(self.plan)]
+    # ---- turning Claude's steps into plan entries ----
+    def _mk_step(self, st, scale, elems, mon):
+        xy = None
+        if st.get("visible", True) and (st.get("x") or st.get("y")):
+            xy = (round(st["x"] / scale), round(st["y"] / scale))
+        s = {"label": st.get("label", ""), "target": st.get("target", ""), "kind": st.get("kind", "other"),
+             "changes_screen": bool(st.get("changes_screen", True)), "xy": xy, "x": 0, "y": 0, "done": False,
+             "why": (st.get("why") or "").strip()}
+        if xy:                                   # put Claude's guess exactly on the real button
+            real = Finder.find(elems, s["target"], s["kind"], mon, near=xy, max_dist=120)
+            if real:
+                s["xy"] = real
+        return s
 
-    def _group(self, start, elems):
-        """Steps to show now from plan[start]: found on screen, max 3, ending at one that changes the screen."""
-        group = []
-        for s in self.plan[start:]:
-            pos = s["xy"] if (self.shot_valid and s["xy"]) else None
-            if pos is None:
-                pos = Finder.find(elems, s["target"], s["kind"], self.mon)
-            if pos is None:
-                break
-            s["x"], s["y"] = pos
-            group.append(s)
-            if s["changes_screen"] or len(group) == 3:
-                break
-        return group
-
-    def _show_group(self, group, arrow_from=None):
-        mon = self.mon
-        with self.lock:
-            self.steps = group
-            self.wait_enter = False
-        view = self._plan_view()
-        if arrow_from is None:
-            cx, cy = cursor_pos()
-            arrow_from = (cx - mon["left"], cy - mon["top"])
-        shown = [dict(s) for s in group]
-        self.on_ui(lambda: self.overlay.show(mon, shown, arrow_from=arrow_from, plan=view))
-
-    def _next_from_plan(self, delay):
-        gen = self.plan_gen
-        time.sleep(delay)                        # let the menu / dialog open
-        i = next((k for k, s in enumerate(self.plan) if not s["done"]), None)
-        if gen != self.plan_gen:
-            return
-        if i is None:
-            log("  All steps done.")
-            self._set_steps([])
-            self.speaker.say("Done. That's everything.")
-            view = self._plan_view()
-            mon = self.mon
-            self.on_ui(lambda: self.overlay.show(mon, [], status="Done \u2713", plan=view))
-            threading.Timer(3, lambda: self.on_ui(self.overlay.hide)).start()
-            return
-        t0, group = time.time(), []
-        while time.time() - t0 < 1.6:
-            if gen != self.plan_gen:
-                return
-            need_screen = not (self.shot_valid and self.plan[i]["xy"])
-            group = self._group(i, self.finder.snapshot() if need_screen else [])
-            if group:
-                break
-            time.sleep(0.15)
-        if gen != self.plan_gen:
-            return
-        if group:
-            log(f"   -> {group[0]['label']}   (found on screen in {time.time() - t0:.1f}s, no thinking)")
-            self._show_group(group, arrow_from=self.overlay.arrow_tip)
-            self.speaker.say(group[0]["label"])
-            return
+    def _locate(self, i, elems=None):
+        """Position of plan[i] on screen now, or None."""
         s = self.plan[i]
-        log(f"   (couldn't find \"{s['target']}\" myself - asking Claude)")
-        rest = "; ".join(p["label"] for p in self.plan if not p["done"])
-        self.ask(f"I did the steps so far. The next one is \"{s['label']}\" but \"{s['target']}\" couldn't "
-                 f"be found on screen automatically. New screenshot attached. Continue from the current "
-                 f"screen. Remaining plan was: {rest}")
+        if self.shot_valid and s["xy"]:
+            return s["xy"]
+        if elems is None:
+            elems = self.finder.snapshot()
+        return Finder.find(elems, s["target"], s["kind"], self.mon)
 
-    # ---- following your clicks ----
+    def _counter(self, i):
+        total = len(self.plan)
+        more = "+" if self.streaming else ""
+        text = ("Tutorial  ·  " if self.tutorial else "") + f"Step {i + 1} of {total}{more}"
+        if i + 1 < total:
+            text += "  ·  next: " + self.plan[i + 1]["label"]
+        return text
+
+    # ---- showing one step: glide while speaking, circle when done speaking ----
+    def _present(self, i, pos, intro=None):
+        with self.lock:
+            self.token += 1
+            token, gen = self.token, self.plan_gen
+            self.cur, self.armed, self.wait_enter = i, False, False
+            s = self.plan[i]
+            s["x"], s["y"] = pos
+        text = intro or self._line(s)
+        if not intro:
+            self.speaker.make(text)               # usually made already, in the background
+        seconds = min(self.speaker.length(text) or 1.2, 1.5)
+        mon = self.mon
+        start = self.overlay.tip
+        if start is None:
+            cx, cy = cursor_pos()
+            start = (cx - mon["left"], cy - mon["top"])
+        cur = {"x": pos[0], "y": pos[1], "label": s["label"], "color": Overlay.STEP_COLORS[i % 3]}
+        counter = self._counter(i)
+        self.on_ui(lambda: self.overlay.present(mon, cur, None, counter, start, seconds))
+        self.speaker.say(text, on_done=lambda: self._arm(token))
+        threading.Thread(target=self._look_ahead, args=(i, token, gen), daemon=True).start()
+
+    def _line(self, s):
+        """What is said for a step: just the label; in tutorial mode also why."""
+        if self.tutorial and s.get("why"):
+            return f"{s['label'].rstrip('.')}. {s['why']}"
+        return s["label"]
+
+    def _arm(self, token):
+        with self.lock:
+            if token != self.token:
+                return
+            self.armed = True
+        self.on_ui(self.overlay.arm)
+        if self.tutorial:                        # show the circle a moment, then do it for them
+            threading.Timer(0.5, lambda: self.do_step() if token == self.token else None).start()
+
+    def toggle_tutorial(self):
+        self.tutorial = not self.tutorial
+        log(f"  (tutorial mode {'ON: I explain and click for you' if self.tutorial else 'off'})")
+        self.speaker.say("Tutorial mode on. I'll explain each step and do the clicking." if self.tutorial
+                         else "Tutorial mode off. You click.")
+        with self.lock:
+            go = self.tutorial and self.armed and self.cur is not None
+            token = self.token
+        if go:
+            threading.Timer(2.5, lambda: self.do_step() if token == self.token else None).start()
+
+    def _look_ahead(self, i, token, gen):
+        """While the step is spoken: make the next voice lines, find the next step on screen,
+        and if it won't be there, ask Claude for a fixed plan before you even click."""
+        nxt = [self._line(p) for p in self.plan[i + 1:i + 3]]
+        self.speaker.prepare(*nxt)
+        if i + 1 >= len(self.plan) or self.plan[i]["changes_screen"]:
+            return                               # the next step only appears after this click
+        pos = self._locate(i + 1)
+        if token != self.token:
+            return
+        if pos:
+            self.prefound[i + 1] = pos
+            faded = {"x": pos[0], "y": pos[1], "label": self.plan[i + 1]["label"]}
+            self.on_ui(lambda: self.overlay.set_next(faded) if token == self.token else None)
+            return
+        if gen == self.plan_gen and self.replan is None and self.brain and not self.streaming:
+            self._replan_in_background(i, gen)
+
+    def _replan_in_background(self, i, gen):
+        s, n = self.plan[i], self.plan[i + 1]
+        done = threading.Event()
+        self.replan = done
+        log(f"   (\"{n['target']}\" isn't on screen - re-planning in the background)")
+
+        def run():
+            try:
+                png, scale, size = capture(self.mon)
+                elems = self.finder.snapshot()
+                q = (f"Step \"{s['label']}\" is being shown to me now. The step after it, \"{n['label']}\", "
+                     f"can't be found on the current screen (\"{n['target']}\" isn't there). Look at this "
+                     f"screenshot and return the plan from \"{s['label']}\" (as step 1) to the end of the task.")
+                data = self.brain.ask(q, png, size)
+                steps = data.get("steps") or []
+                if gen != self.plan_gen or not steps:
+                    return
+                new = [self._mk_step(st, scale, elems, self.mon) for st in steps[:12]]
+                with self.lock:
+                    new[0].update(done=self.plan[i]["done"], x=self.plan[i]["x"], y=self.plan[i]["y"])
+                    self.plan[i:] = new
+                    self.prefound = {}
+                    self.shot_valid = True
+                log("   (new plan from here: " + "; ".join(p["label"] for p in new[1:]) + ")")
+                self.speaker.prepare(*[self._line(p) for p in new[1:3]])
+            except Exception as e:
+                log(f"  (background re-plan failed: {e!r})")
+            finally:
+                self.replan = None
+                done.set()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    # ---- your click on the circle ----
     def on_click(self, x, y, button, pressed):
         if not pressed or time.time() < self.ignore_clicks_until:
             return
         with self.lock:
-            if not self.steps:
-                return
+            if self.cur is None or not self.armed:
+                return                           # no circle up yet: clicks don't count
+            s = self.plan[self.cur]
             mx, my = x - self.mon["left"], y - self.mon["top"]
-            hit = None
-            for i, s in enumerate(self.steps):
-                if not s["done"] and (s["x"] - mx) ** 2 + (s["y"] - my) ** 2 <= CLICK_RADIUS ** 2:
-                    hit = i
-                    break
-            if hit is None:
-                return
-            for s in self.steps[:hit + 1]:
-                s["done"] = True
-            self._after_progress(typed=False)
+            if (s["x"] - mx) ** 2 + (s["y"] - my) ** 2 > CLICK_RADIUS ** 2:
+                return                           # not there: ignore
+            self._accept(self.cur, typed=False)
 
-    def _after_progress(self, typed):
-        """Called with the lock held after one or more steps were ticked off."""
-        steps = [dict(s) for s in self.steps]
-        view = self._plan_view()
-        self.on_ui(lambda: (self.overlay.update_steps(steps), self.overlay.set_plan(view)))
-        last_done = max(i for i, s in enumerate(self.steps) if s["done"])
-        if _verb(self.steps[last_done]["label"]) == "type" and not typed:
+    def _accept(self, i, typed):
+        """Called with the lock held: step i is done."""
+        s = self.plan[i]
+        s["done"], self.armed = True, False
+        self.token += 1
+        self.speaker.tick()
+        self.on_ui(self.overlay.accepted)
+        if s["changes_screen"]:
+            self.shot_valid = False
+            self.prefound = {}
+        if _verb(s["label"]) == "type" and not typed:
             self.wait_enter = True               # let them type; Enter moves on
+            self.on_ui(lambda: self.overlay.set_status("Type it, then press Enter"))
             return
-        if all(s["done"] for s in self.steps):
-            if any(s["changes_screen"] for s in self.steps):
-                self.shot_valid = False
-            dbl = any(_verb(s["label"]) == "double-click" for s in self.steps)
-            self.steps = []
-            threading.Thread(target=self._next_from_plan, args=(0.45 if dbl else 0.25,), daemon=True).start()
+        threading.Thread(target=self._advance, args=(i, self.plan_gen), daemon=True).start()
 
     def on_enter(self, _event=None):
         with self.lock:
-            if self.wait_enter and self.steps and all(s["done"] for s in self.steps):
-                self.wait_enter = False
-                self.steps = []
-                threading.Thread(target=self._next_from_plan, args=(0.2,), daemon=True).start()
+            if not self.wait_enter or self.cur is None:
+                return
+            self.wait_enter = False
+            i = self.cur
+        self.on_ui(lambda: self.overlay.set_status(None))
+        threading.Thread(target=self._advance, args=(i, self.plan_gen, 0.25), daemon=True).start()
+
+    def _advance(self, i, gen, delay=None):
+        s = self.plan[i]
+        if delay is None:
+            delay = (0.45 if _verb(s["label"]) == "double-click" else 0.3) if s["changes_screen"] else 0.05
+        time.sleep(delay)                        # let the menu / dialog open
+        j = i + 1
+        t0 = time.time()
+        while j >= len(self.plan) and self.streaming and gen == self.plan_gen and time.time() - t0 < 30:
+            time.sleep(0.1)                      # Claude is still writing the rest of the plan
+        if self.replan:
+            self.on_ui(lambda: self.overlay.set_status("Thinking...", thinking=True))
+            self.replan.wait(30)
+            self.on_ui(lambda: self.overlay.set_status(None, thinking=False))
+        if gen != self.plan_gen:
+            return
+        if j >= len(self.plan):
+            return self._finish()
+        pos = self.prefound.pop(j, None)
+        t0 = time.time()
+        while pos is None and time.time() - t0 < 1.6:
+            if gen != self.plan_gen:
+                return
+            pos = self._locate(j)
+            if pos is None:
+                time.sleep(0.12)
+        if gen != self.plan_gen:
+            return
+        if pos:
+            log(f"   -> {self.plan[j]['label']}   (on screen {time.time() - t0 + delay:.1f}s after your click)")
+            return self._present(j, pos)
+        s = self.plan[j]
+        log(f"   (couldn't find \"{s['target']}\" myself - asking Claude)")
+        rest = "; ".join(p["label"] for p in self.plan[j:])
+        self.ask(f"I did the steps so far. The next one is \"{s['label']}\" but \"{s['target']}\" couldn't "
+                 f"be found on screen automatically. New screenshot attached. Continue from the current "
+                 f"screen. Remaining plan was: {rest}", keep_task=True)
+
+    def _finish(self):
+        log("  All steps done.")
+        with self.lock:
+            self.cur = None
+        self.memory.save(self.task_app, self.task, self.plan)
+        offer = self.offer
+        say = "Done." + (f" Next, you could {offer[0].lower() + offer[1:]}" if offer else "")
+        status = "Done ✓" + (f"   Next idea: {offer}  (F7 = yes)" if offer else "")
+        mon = self.mon
+        self.on_ui(lambda: self.overlay.status_only(mon, status))
+        self.speaker.say(say)
+        threading.Timer(12 if offer else 3, lambda: self.on_ui(
+            lambda: self.overlay.hide() if self.cur is None and not self.busy else None)).start()
 
     # ---- F6: do the current step for me ----
     def do_step(self):
         with self.lock:
-            todo = [s for s in self.steps if not s["done"]]
-            if not todo or self.busy:
+            if self.cur is None:
                 return
-            s = todo[0]
+            s = self.plan[self.cur]
             self.ignore_clicks_until = time.time() + 0.8
         from pynput.keyboard import Controller as Keys
         from pynput.mouse import Button, Controller as Mouse
@@ -1108,8 +1468,8 @@ class App:
             time.sleep(0.15)
             Keys().type(_type_text(s["label"]))
         with self.lock:
-            s["done"] = True
-            self._after_progress(typed=True)
+            if self.cur is not None and self.plan[self.cur] is s and not s["done"]:
+                self._accept(self.cur, typed=True)
 
     # ---- talking: hold F9 ----
     def talk_down(self, _event=None):
@@ -1126,8 +1486,9 @@ class App:
             log(f"  Microphone error: {e}")
             return
         self.recording = True
+        self._stop_steps()
         log("\n[listening... release F9 to send]")
-        self.on_ui(lambda: self.overlay.status_only(self.mon, "\u25cf Listening (release F9 to send)"))
+        self.on_ui(lambda: self.overlay.status_only(self.mon, "● Listening (release F9 to send)"))
         threading.Thread(target=self._live_words, daemon=True).start()
 
     def _live_words(self):
@@ -1141,7 +1502,7 @@ class App:
                 text = ""
             if text and text != last and self.recording:
                 last = text
-                self.on_ui(lambda t=text: self.overlay.set_status("\u25cf " + t))
+                self.on_ui(lambda t=text: self.overlay.set_status("● " + t))
 
     def talk_up(self, _event=None):
         if not self.recording:
@@ -1163,86 +1524,116 @@ class App:
             self.on_ui(self.overlay.hide)
             return
         log(f"You: {text}")
-        self.ask(text, shown=f"\u201c{text}\u201d")
+        self.ask(text, shown=f"“{text}”")
 
     def next_step(self):
-        self.ask("What's next? New screenshot attached.")
+        if self.offer and self.cur is None:
+            offer, self.offer = self.offer, ""
+            log(f"You (F7): {offer}")
+            return self.ask(offer, shown=f"“{offer}”")
+        self.ask("What's next? New screenshot attached.", keep_task=True)
 
     def wrong(self):
         log("  (you pressed F10: that was wrong)")
         self.ask("That was WRONG - it didn't do what I wanted. Look at the new screenshot and "
-                 "suggest a different way. Don't repeat the same step.")
+                 "suggest a different way. Don't repeat the same step.", keep_task=True)
 
     def clear(self):
         self.speaker.stop()
-        self.plan_gen += 1
-        self._set_steps([])
+        self._stop_steps()
         self.on_ui(self.overlay.hide)
 
-    def ask(self, question, shown=None):
+    def ask(self, question, shown=None, keep_task=False):
         if self.busy:
             log("  (still working on the last one)")
             return
         self.busy = True
-        threading.Thread(target=self._ask, args=(question, shown), daemon=True).start()
+        threading.Thread(target=self._ask, args=(question, shown, keep_task), daemon=True).start()
 
-    def _ask(self, question, shown=None):
+    def _ask(self, question, shown=None, keep_task=False):
         try:
-            self.plan_gen += 1
-            self._set_steps([])
+            self._stop_steps()
             self.speaker.stop()
             mon = current_monitor()
             self.mon = mon
-            self.on_ui(self.overlay.hide, wait=True)   # don't photograph our own circles
-            time.sleep(0.12)
+            if not self.overlay.invisible_to_capture:
+                self.on_ui(self.overlay.hide, wait=True)   # don't photograph our own pointers
+                time.sleep(0.12)
             png, scale, size = capture(mon)
-            elems = self.finder.snapshot()
+            snap, got = {}, threading.Event()       # read the buttons while Claude thinks
+            threading.Thread(target=lambda: (snap.update(e=self.finder.snapshot()), got.set()), daemon=True).start()
+
+            def elems():
+                got.wait(4)
+                return snap.get("e", [])
+            if not keep_task:
+                self.task, self.task_app, self.offer = question, foreground_app(), ""
+            hint = self.memory.hint(self.task_app, question) if not keep_task else ""
             status = (shown + "\n" if shown else "") + "Thinking..."
-            self.on_ui(lambda: self.overlay.status_only(mon, status))
+            self.on_ui(lambda: self.overlay.status_only(mon, status, thinking=True))
+            gen = self.plan_gen
+            with self.lock:
+                self.plan, self.streaming, self.shot_valid = [], True, True
+            st = {"n": 0, "started": False}
             t0 = time.time()
-            data = self.brain.ask(question, png, size)
+
+            def take(steps):
+                if gen != self.plan_gen:
+                    return
+                for raw in steps[st["n"]:12]:
+                    s = self._mk_step(raw, scale, elems(), mon)
+                    with self.lock:
+                        self.plan.append(s)
+                st["n"] = max(st["n"], min(len(steps), 12))
+
+            def start(say):
+                if st["started"] or gen != self.plan_gen or not self.plan:
+                    return
+                st["started"] = True
+                pos = self._locate(0, elems())
+                if pos:
+                    log(f"   (step 1 ready after {time.time() - t0:.1f}s - showing it while Claude finishes)")
+                    threading.Thread(target=self._present, args=(0, pos, say), daemon=True).start()
+                else:
+                    self.on_ui(lambda: self.overlay.set_status(
+                        "I can't see step 1 on screen - press F7 to look again", thinking=False))
+                    self.speaker.say(say)
+
+            def on_partial(say, steps):
+                take(steps)
+                if say and steps:
+                    start(say)
+
+            tutor = ("\n(TUTORIAL MODE: I want to learn. Fill \"why\" for every step; I'll watch you do it.)"
+                     if self.tutorial else "")
+            data = self.brain.ask(question + hint + tutor, png, size, on_partial=on_partial)
             dt = time.time() - t0
-            plan = []
-            for st in data.get("steps", [])[:12]:
-                xy = None
-                if st.get("visible", True) and (st.get("x") or st.get("y")):
-                    xy = (round(st["x"] / scale), round(st["y"] / scale))
-                plan.append({"label": st["label"], "target": st.get("target", ""), "kind": st.get("kind", "other"),
-                             "changes_screen": bool(st.get("changes_screen", True)), "xy": xy,
-                             "x": 0, "y": 0, "done": False})
-            snapped = 0
-            for st in plan:                      # put Claude's guess exactly on the real button
-                if st["xy"]:
-                    real = Finder.find(elems, st["target"], st["kind"], mon, near=st["xy"], max_dist=120)
-                    if real:
-                        st["xy"], snapped = real, snapped + 1
+            take(data.get("steps", []))
+            with self.lock:
+                self.streaming = False
             say = data.get("say", "")
+            self.offer = (data.get("next_task") or "").strip() or self.offer
             log(f"Claude ({dt:.1f}s, {data.get('_usage', '')}): {say}")
-            for i, st in enumerate(plan, 1):
-                log(f"   {i}. {st['label']}" + ("" if st["xy"] else "   (found later)"))
-            if snapped:
-                log(f"   ({snapped} snapped onto the exact button)")
+            for i, s in enumerate(self.plan, 1):
+                log(f"   {i}. {s['label']}" + ("" if s["xy"] else "   (found later)"))
             if data.get("_err"):
                 log(f"   detail: {data['_err']}")
-            if data.get("done"):
-                log("   (task done - type 'new' to start a fresh task)")
-            with self.lock:
-                self.plan = plan
-                self.plan_gen += 1
-                self.shot_valid = True
-            group = self._group(0, elems) if plan else []
-            if group:
-                self._show_group(group)
-            elif plan:
-                self.on_ui(lambda: self.overlay.show(mon, [], status="I can't see step 1 on screen - press F7 to look again",
-                                                     plan=self._plan_view()))
+            if gen != self.plan_gen:
+                return
+            if self.plan:
+                start(say)
+            elif data.get("done"):
+                self._finish()
             else:
-                self.on_ui(self.overlay.hide)
-            self.speaker.say(say)
+                self.on_ui(lambda: self.overlay.status_only(mon, say) if say else self.overlay.hide())
+                self.speaker.say(say, on_done=lambda: threading.Timer(
+                    4, lambda: self.on_ui(lambda: self.overlay.hide() if self.cur is None and not self.busy
+                                          else None)).start())
         except Exception as e:
             log(f"  Error: {e!r}")
             self.on_ui(self.overlay.hide)
         finally:
+            self.streaming = False
             self.busy = False
 
     # ---- typed input ----
@@ -1274,6 +1665,7 @@ class App:
         keyboard.add_hotkey(KEY_NEXT, self.next_step)
         keyboard.add_hotkey(KEY_CLEAR, self.clear)
         keyboard.add_hotkey(KEY_WRONG, self.wrong)
+        keyboard.add_hotkey(KEY_TUTOR, self.toggle_tutorial, suppress=True)   # not the app's own F1 help
         keyboard.add_hotkey(KEY_DO, lambda: threading.Thread(target=self.do_step, daemon=True).start())
         mouse.Listener(on_click=self.on_click, daemon=True).start()
         log(__doc__.split("Run:")[0].strip())
@@ -1293,26 +1685,31 @@ class App:
         os._exit(0)
 
     def demo(self):
-        """Draw fake steps near the mouse, so you can check the overlay without Claude.
-        Click circle 1 and watch it tick off and the arrow move on."""
+        """Fake 3-step task near the mouse, so you can try the flow without Claude:
+        the pointer glides while it talks, then the circle appears - click it."""
         from pynput import mouse
         mon = current_monitor()
         self.mon = mon
         cx, cy = cursor_pos()
         x, y = cx - mon["left"], cy - mon["top"]
-        steps = [{"x": x + 120, "y": y + 60, "label": "Click here (demo)", "done": False},
-                 {"x": x + 300, "y": y + 160, "label": "Then this one", "done": False}]
-        for st in steps:
-            st.update(target="", kind="other", changes_screen=False, xy=(st["x"], st["y"]))
-        self.plan, self.shot_valid = steps, True
-        self._set_steps(list(steps))
+        self.plan = [
+            {"label": "Click here first", "xy": (x + 140, y + 60), "changes_screen": False},
+            {"label": "Then this one", "xy": (x + 320, y + 170), "changes_screen": False},
+            {"label": "And the last one", "xy": (x + 120, y + 260), "changes_screen": True},
+        ]
+        for s in self.plan:
+            s.update(target="", kind="other", x=0, y=0, done=False)
+        self.shot_valid = True
+        self.offer = "try a real question with F9"
         mouse.Listener(on_click=self.on_click, daemon=True).start()
-        log("Demo: circles near your mouse for 20 s. Click circle 1, then circle 2.")
-        self.overlay.show(mon, steps, arrow_from=(x, y), plan=self._plan_view())
-        self.speaker.say("This is a demo. Click the red circle.")
-        self.root.after(20000, self.root.destroy)
+        log("Demo: wait for the circle, then click it. 3 steps; closes after 40 s.")
+        self.speaker.warm_up()
+        threading.Thread(target=self._present, args=(0, self.plan[0]["xy"], "This is a demo. Click here first."),
+                         daemon=True).start()
+        self.root.after(40000, self.root.destroy)
         self.root.mainloop()
         self.speaker.stop()
+
 
 if __name__ == "__main__":
     if "--demo" in sys.argv:
