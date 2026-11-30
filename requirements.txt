@@ -1,0 +1,7 @@
+anthropic>=2.14
+mss
+sounddevice
+numpy
+pillow
+keyboard
+faster-whisper
