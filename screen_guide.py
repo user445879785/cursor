@@ -264,8 +264,9 @@ send a new screenshot and you continue from there.
 expand arrow) and say so.
 - "label" is a very short instruction shown next to the circle, e.g. "Click Levels" or \
 "Double-click 1 - Grid". Max 6 words.
-- "say" is spoken aloud: one or two short, natural sentences in the same language the user used. \
-No coordinates, no markdown.
+- "say" is spoken aloud: one or two short, natural sentences in the SAME language as the \
+user's question text (English question = English answer; ignore the language of the screen or \
+any other context). No coordinates, no markdown.
 - If you are not sure which element it is, say so honestly and point to the most likely one.
 - Never invent buttons that are not on the screen. If the software can't do what they ask, say so.
 - If the task is finished, set done=true and steps=[].
