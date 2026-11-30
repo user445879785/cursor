@@ -32,9 +32,9 @@ import tkinter as tk
 # Settings (override with environment variables if you like)
 # --------------------------------------------------------------------------
 GUIDE_MODE = os.environ.get("GUIDE_MODE", "").lower()     # "pro" (Claude Code, no API key) or "api"; auto if empty
-CC_MODEL = os.environ.get("GUIDE_CC_MODEL", "opus")        # Pro mode model alias: opus / sonnet (faster)
+CC_MODEL = os.environ.get("GUIDE_CC_MODEL", "sonnet")        # Pro mode model alias: opus / sonnet (faster)
 MODEL = os.environ.get("GUIDE_MODEL", "claude-opus-5-5")   # API mode model
-EFFORT = os.environ.get("GUIDE_EFFORT", "low")             # low = faster, medium/high = more careful
+EFFORT = os.environ.get("GUIDE_EFFORT", "medium")             # low = faster, medium/high = more careful
 WHISPER_MODEL = os.environ.get("GUIDE_WHISPER", "base")    # tiny / base / small (small = better accents, slower)
 VOICE_OUT = os.environ.get("GUIDE_VOICE", "1") != "0"      # 0 = no spoken answers
 TTS_VOICE = os.environ.get("GUIDE_TTS_VOICE", "en-US-AndrewMultilingualNeural")  # or en-US-AvaMultilingualNeural, en-GB-RyanNeural
@@ -655,6 +655,10 @@ class Overlay:
     def status_only(self, mon, text):
         self.show(mon, [], status=text)
 
+    def set_status(self, text):
+        """Change the status line (keeps the circles) and restart its seconds counter."""
+        self.status, self.status_t0 = text, time.time()
+
     STEP_COLORS = ["#e8457c", "#4f7cff", "#16b5a6"]      # 1 pink, 2 blue, 3 teal (like multiplayer cursors)
     DONE_COLOR = "#22c55e"
 
@@ -831,7 +835,7 @@ class App:
             return
         if all(s["done"] for s in self.steps):
             self._schedule_advance()
-            self.on_ui(lambda: setattr(self.overlay, "status", "Got it - looking at the screen..."))
+            self.on_ui(lambda: self.overlay.set_status("Got it - looking at the screen..."))
 
     def on_enter(self, _event=None):
         with self.lock:

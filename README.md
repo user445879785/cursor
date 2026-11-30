@@ -50,8 +50,8 @@ doesn't guess). `knowledge/advance_design.md` covers levels/systems, elements, l
 analysis. Add your own notes there; plain text is fine.
 
 ## Settings (environment variables, optional)
-- `GUIDE_CC_MODEL` = Pro mode model: `opus` (default) or `sonnet` (faster, lighter on limits)
-- `GUIDE_EFFORT` = `low` (default, ~2–3 s) / `medium` / `high` (slower, more careful)
+- `GUIDE_CC_MODEL` = Pro mode model: `sonnet` (default, fastest) or `opus`
+- `GUIDE_EFFORT` = `medium` (default, ~2–3 s with Sonnet) / `low` / `high` (slower, more careful)
 - `GUIDE_WHISPER` = `tiny` / `base` (default) / `small` (better with accents, slower)
 - `GUIDE_VOICE` = `0` to turn spoken answers off
 - `GUIDE_KOKORO_VOICE` = local voice: `am_michael` (default), `am_adam`, `af_heart`, `bm_george`...
