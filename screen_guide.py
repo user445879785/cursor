@@ -39,9 +39,11 @@ WHISPER_MODEL = os.environ.get("GUIDE_WHISPER", "base")    # tiny / base / small
 VOICE_OUT = os.environ.get("GUIDE_VOICE", "1") != "0"      # 0 = no spoken answers
 TTS_VOICE = os.environ.get("GUIDE_TTS_VOICE", "en-US-AndrewMultilingualNeural")  # or en-US-AvaMultilingualNeural, en-GB-RyanNeural
 TTS_RATE = os.environ.get("GUIDE_TTS_RATE", "+5%")
+KOKORO_VOICE = os.environ.get("GUIDE_KOKORO_VOICE", "am_michael")  # local voice: am_michael, am_adam, af_heart, bm_george...
+KOKORO_SPEED = float(os.environ.get("GUIDE_KOKORO_SPEED", "1.05"))
 KEY_TALK, KEY_NEXT, KEY_CLEAR, KEY_DO, KEY_WRONG = "f9", "f7", "f8", "f6", "f10"
 CLICK_RADIUS = 45          # a click this close (px) to a circle counts as "clicked it"
-ADVANCE_DELAY = 1.2        # seconds after your last circle click before it looks at the new screen
+ADVANCE_DELAY = 0.5        # seconds after your last circle click before it looks at the new screen
 OVERLAY_SECONDS = 90        # circles disappear after this long
 HISTORY_TURNS = 6           # how many earlier Q/A pairs Claude remembers (text only, no old images)
 
@@ -169,14 +171,17 @@ class Recorder:
 # Voice out (Windows built-in speech, no install)
 # --------------------------------------------------------------------------
 class Speaker:
-    """Natural Microsoft neural voice (edge-tts, needs internet). No robotic fallback:
-    if the voice service doesn't answer, the text is only shown.
-    It only ever speaks AFTER you've sent your question, and pressing F9/F8 cuts it off,
-    so it never talks over you."""
+    """Voice out. Main voice: Kokoro, a natural neural voice that runs on this PC (offline,
+    no waiting on a server). It speaks phrase by phrase so the first words come in ~1 s.
+    If Kokoro isn't installed, uses the Microsoft online neural voice. Never a robotic voice.
+    It only speaks AFTER you've sent your question, and pressing F9/F8 cuts it off."""
 
     def __init__(self):
         self.gen = 0          # bumps on every stop/say so stale audio never plays
+        self.kokoro = None
+        self._load_lock = threading.Lock()
 
+    # ---- control ----
     def stop(self):
         self.gen += 1
         try:
@@ -190,8 +195,70 @@ class Speaker:
             return
         self.stop()
         gen = self.gen
-        threading.Thread(target=self._neural, args=(text, gen), daemon=True).start()
+        threading.Thread(target=self._speak, args=(text, gen), daemon=True).start()
 
+    def warm_up(self):
+        """Load the local voice at startup (takes ~2 s) so the first answer speaks at once."""
+        if VOICE_OUT:
+            threading.Thread(target=self._load_kokoro, daemon=True).start()
+
+    # ---- local voice (Kokoro) ----
+    def _load_kokoro(self):
+        with self._load_lock:
+            if self.kokoro is not None:
+                return self.kokoro or None
+            model = os.path.join(HERE, "voices", "kokoro-v1.0.int8.onnx")
+            voices = os.path.join(HERE, "voices", "voices-v1.0.bin")
+            try:
+                from kokoro_onnx import Kokoro
+                k = Kokoro(model, voices)
+                k.create("ready", voice=KOKORO_VOICE, lang="en-us")      # first run is slow; do it now
+                self.kokoro = k
+            except Exception as e:
+                log(f"  (local voice not available: {e.__class__.__name__}; using the online voice)")
+                self.kokoro = False
+            return self.kokoro or None
+
+    @staticmethod
+    def _phrases(text):
+        """Split into short phrases at sentence ends and commas, so speaking can start early."""
+        import re
+        parts, out = re.split(r"(?<=[.!?;:,])\s+", text.strip()), []
+        for p in parts:
+            if out and len(out[-1]) < 18:          # don't speak tiny fragments on their own
+                out[-1] += " " + p
+            else:
+                out.append(p)
+        return [p for p in out if p]
+
+    def _speak(self, text, gen):
+        k = self._load_kokoro()
+        if k is None:
+            return self._online(text, gen)
+        import sounddevice as sd
+        q = queue.Queue()
+
+        def make():
+            for p in self._phrases(text):
+                if gen != self.gen:
+                    break
+                try:
+                    audio, sr = k.create(p, voice=KOKORO_VOICE, speed=KOKORO_SPEED, lang="en-us")
+                    q.put((audio, sr))
+                except Exception as e:
+                    log(f"  (voice error: {e.__class__.__name__})")
+                    break
+            q.put(None)
+
+        threading.Thread(target=make, daemon=True).start()
+        while True:
+            item = q.get()
+            if item is None or gen != self.gen:
+                return
+            sd.play(item[0], item[1])
+            sd.wait()
+
+    # ---- online voice (Microsoft edge-tts), only if Kokoro is missing ----
     @staticmethod
     async def _fetch(text):
         import edge_tts
@@ -203,35 +270,14 @@ class Speaker:
             raise RuntimeError("no audio")
         return bytes(mp3)
 
-    async def _fetch_fastest(self, text):
-        """The voice service sometimes takes 10 s+ to answer one request. If the first
-        request hasn't finished after 1.5 s, send a second one and play whichever wins."""
-        import asyncio
-        tasks = [asyncio.ensure_future(self._fetch(text))]
-        done, _ = await asyncio.wait(tasks, timeout=1.5)
-        if not done:
-            tasks.append(asyncio.ensure_future(self._fetch(text)))
-        try:
-            for fut in asyncio.as_completed(tasks, timeout=20):
-                try:
-                    return await fut
-                except asyncio.TimeoutError:
-                    raise
-                except Exception:
-                    continue
-            raise RuntimeError("voice service failed")
-        finally:
-            for t in tasks:
-                t.cancel()
-
-    def _neural(self, text, gen):
+    def _online(self, text, gen):
         try:
             import asyncio
             import av
             import numpy as np
             import sounddevice as sd
 
-            mp3 = asyncio.run(self._fetch_fastest(text))
+            mp3 = asyncio.run(asyncio.wait_for(self._fetch(text), 20))
             if gen != self.gen:
                 return
             container = av.open(io.BytesIO(mp3))
@@ -247,17 +293,6 @@ class Speaker:
         except Exception as e:
             if gen == self.gen:
                 log(f"  (voice service didn't answer: {e.__class__.__name__} - read the text above)")
-
-    def warm_up(self):
-        """First neural-voice request is slow (connection setup); do it silently at startup."""
-        def run():
-            try:
-                import asyncio
-                asyncio.run(asyncio.wait_for(self._fetch("ready"), 20))
-            except Exception:
-                pass
-        if VOICE_OUT:
-            threading.Thread(target=run, daemon=True).start()
 
 
 # --------------------------------------------------------------------------
@@ -397,72 +432,121 @@ class Brain:
 
 
 class ProBrain:
-    """Uses your Claude Pro/Max subscription through Claude Code's print mode (`claude -p`).
-    No API key. Claude Code gets only the Read tool and a short system prompt, so each
-    question stays small. One Claude Code session per task (F7 continues it, `new` resets)."""
+    """Uses your Claude Pro/Max subscription through Claude Code (no API key).
+    One Claude Code process stays running in the background and gets each screenshot
+    directly (no file reading, no start-up per question), so answers take ~2-3 s.
+    The process is replaced after MAX_TURNS_PER_TASK answers or when you type `new`,
+    so old screenshots don't pile up. A spare process is started ahead of time."""
 
-    MAX_TURNS_PER_TASK = 8      # start a fresh session after this, so old screenshots don't pile up
+    MAX_TURNS_PER_TASK = 8
 
     def __init__(self):
         import shutil
         self.exe = shutil.which("claude")
         if not self.exe:
             raise SystemExit("Claude Code ('claude') isn't installed or not on PATH.")
-        self.shots = os.path.join(HERE, "_shots")
-        os.makedirs(self.shots, exist_ok=True)
-        self.session = None
+        self.size = None
+        self.proc = None
+        self.spare = None
         self.turns = 0
-        self.n = 0
+        self.lock = threading.Lock()
 
-    def ask(self, question, png, size):
-        import uuid
+    def _start(self, size):
         W, H = size
-        # fresh file each time (old ones deleted) so Claude never re-reads a stale image
-        for f in os.listdir(self.shots):
-            try:
-                os.remove(os.path.join(self.shots, f))
-            except OSError:
-                pass
-        self.n += 1
-        path = os.path.join(self.shots, f"screen_{self.n}.png").replace("\\", "/")
-        with open(path, "wb") as f:
-            f.write(png)
-
-        if self.turns >= self.MAX_TURNS_PER_TASK:
-            self.reset()
-        cmd = [self.exe, "-p",
-               f"Current screenshot: {path} ({W}x{H} px). Read it first.\n\nUser: {question}",
-               "--system-prompt", SYSTEM.format(W=W, H=H) +
-               "\nAlways Read the screenshot file named in the message before answering.",
-               "--tools", "Read", "--allowedTools", "Read",
-               "--strict-mcp-config", "--disable-slash-commands",
+        cmd = [self.exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+               "--verbose",
+               "--system-prompt", SYSTEM.format(W=W, H=H),
+               "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
                "--json-schema", json.dumps(SCHEMA),
-               "--output-format", "json",
                "--effort", EFFORT]
         if CC_MODEL:
             cmd += ["--model", CC_MODEL]
-        if self.session:
-            cmd += ["--resume", self.session]
+        return subprocess.Popen(cmd, cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+
+    @staticmethod
+    def _kill(p):
+        if p and p.poll() is None:
+            try:
+                p.kill()
+            except OSError:
+                pass
+
+    def prepare(self, size):
+        """Start a process ahead of time (call at startup) so the first question is fast."""
+        with self.lock:
+            if self.spare is None or self.spare.poll() is not None or self.size != size:
+                self._kill(self.spare)
+                self.size = size
+                self.spare = self._start(size)
+
+    def _take_process(self, size):
+        if self.proc and self.proc.poll() is None and self.size == size:
+            return self.proc
+        self._kill(self.proc)
+        if self.spare and self.spare.poll() is None and self.size == size:
+            self.proc, self.spare = self.spare, None
         else:
-            self.session = str(uuid.uuid4())
-            cmd += ["--session-id", self.session]
+            self._kill(self.spare)
+            self.spare = None
+            self.size = size
+            self.proc = self._start(size)
+        self.turns = 0
+        return self.proc
 
-        try:
-            p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, encoding="utf-8",
-                               stdin=subprocess.DEVNULL,
-                               errors="replace", timeout=180, creationflags=subprocess.CREATE_NO_WINDOW)
-        except subprocess.TimeoutExpired:
-            self.reset()
-            return {"say": "Claude took too long. Try again.", "steps": [], "done": False}
-        try:
-            out = json.loads(p.stdout)
-        except json.JSONDecodeError:
-            self.reset()
-            return {"say": "Claude Code gave an unexpected answer.", "steps": [], "done": False,
-                    "_err": (p.stdout or p.stderr)[-400:]}
+    def ask(self, question, png, size):
+        with self.lock:
+            if self.turns >= self.MAX_TURNS_PER_TASK:
+                self._kill(self.proc)
+                self.proc = None
+            p = self._take_process(size)
+            msg = {"type": "user", "message": {"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                             "data": base64.standard_b64encode(png).decode()}},
+                {"type": "text", "text": question}]}}
+            try:
+                p.stdin.write(json.dumps(msg) + "\n")
+                p.stdin.flush()
+            except OSError:
+                self._kill(p)
+                self.proc = None
+                return {"say": "Claude Code stopped unexpectedly. Ask again.", "steps": [], "done": False,
+                        "_err": (p.stderr.read() if p.stderr else "")[-400:]}
 
-        if out.get("is_error"):
-            msg = str(out.get("result", ""))
+            result, box = None, {}
+
+            def read():
+                for line in p.stdout:
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("type") == "result":
+                        box["r"] = ev
+                        return
+
+            t = threading.Thread(target=read, daemon=True)
+            t.start()
+            t.join(120)
+            result = box.get("r")
+            if result is None:
+                self._kill(p)
+                self.proc = None
+                err = ""
+                if p.poll() is not None and p.stderr:
+                    err = p.stderr.read()[-400:]
+                if "login" in err.lower():
+                    return {"say": "Claude Code isn't logged in. Open a command window, type claude, then slash login.",
+                            "steps": [], "done": False, "_err": err}
+                return {"say": "Claude didn't answer. Try again.", "steps": [], "done": False, "_err": err}
+
+            # spare for the next task, started while you read the answer
+            if self.turns + 1 >= self.MAX_TURNS_PER_TASK and (self.spare is None or self.spare.poll() is not None):
+                self.spare = self._start(size)
+
+        if result.get("is_error"):
+            msg = str(result.get("result", ""))
             self.reset()
             if "login" in msg.lower():
                 return {"say": "Claude Code isn't logged in. Open a command window, type claude, then slash login.",
@@ -471,21 +555,30 @@ class ProBrain:
                 return {"say": "You've hit your Claude usage limit for now.", "steps": [], "done": False, "_err": msg}
             return {"say": "Claude Code reported an error.", "steps": [], "done": False, "_err": msg}
 
-        data = out.get("structured_output")
+        data = result.get("structured_output")
         if not isinstance(data, dict):
             try:
-                data = json.loads(out.get("result", ""))
+                data = json.loads(result.get("result", ""))
             except (json.JSONDecodeError, TypeError):
-                return {"say": str(out.get("result", ""))[:300], "steps": [], "done": False}
+                return {"say": str(result.get("result", ""))[:300], "steps": [], "done": False}
         self.turns += 1
-        u = out.get("usage") or {}
+        u = result.get("usage") or {}
         data["_usage"] = (f"Pro: in {u.get('input_tokens', 0)} + cached {u.get('cache_read_input_tokens', 0)}"
                           f" / out {u.get('output_tokens', 0)} tokens, turn {self.turns}")
         return data
 
     def reset(self):
-        self.session = None
-        self.turns = 0
+        """Forget the task: drop the current process; the spare (or a new one) takes over."""
+        with self.lock:
+            self._kill(self.proc)
+            self.proc = None
+            self.turns = 0
+        if self.size:
+            threading.Thread(target=self.prepare, args=(self.size,), daemon=True).start()
+
+    def close(self):
+        self._kill(self.proc)
+        self._kill(self.spare)
 
 
 def make_brain():
@@ -562,60 +655,69 @@ class Overlay:
     def status_only(self, mon, text):
         self.show(mon, [], status=text)
 
+    STEP_COLORS = ["#e8457c", "#4f7cff", "#16b5a6"]      # 1 pink, 2 blue, 3 teal (like multiplayer cursors)
+    DONE_COLOR = "#22c55e"
+
+    @staticmethod
+    def _pill(c, x0, y0, x1, y1, fill):
+        r = (y1 - y0) / 2
+        pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1,
+               x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+        return c.create_polygon(pts, smooth=True, fill=fill, outline="")
+
+    def _cursor(self, c, tip, col, k):
+        pts = [v for (ax, ay) in self.ARROW for v in (tip[0] + ax * k, tip[1] + ay * k)]
+        c.create_polygon(pts, fill=col, outline="white", width=2, joinstyle="round")
+
     def _draw(self):
         c = self.canvas
         c.delete("all")
         W, H = self.mon["width"], self.mon["height"]
-        r = 26 + 5 * abs((self.pulse % 10) - 5) / 5        # gentle pulse
-        target = None
-        for i, s in enumerate(self.steps, 1):
+        ph = abs((self.pulse % 24) - 12) / 12                 # 0..1 pulse
+        current = next((i for i, s in enumerate(self.steps) if not s.get("done")), None)
+        for i, s in enumerate(self.steps):
             x, y, label, done = s["x"], s["y"], s["label"], s.get("done")
-            if done:
-                col = "#2ecc71"
-            elif target is None:
-                col, target = "#ff2d2d", (x, y)
-            else:
-                col = "#ff9a1f"
-            c.create_oval(x - r, y - r, x + r, y + r, outline=col, width=5 if col == "#ff2d2d" else 3)
-            c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=col, outline=col)
-            # number badge on the circle's top-left
-            bx, by = x - r * 0.75, y - r * 0.75
-            c.create_oval(bx - 12, by - 12, bx + 12, by + 12, fill=col, outline="white", width=2)
-            c.create_text(bx, by, text="✓" if done else str(i), fill="white", font=("Segoe UI", 11, "bold"))
-            # label box, kept inside the screen
-            tx = x + 40 if x < W - 360 else x - 40
-            anchor = "w" if x < W - 360 else "e"
-            ty = min(max(y, 20), H - 20)
-            t = c.create_text(tx, ty, text=f"{i}. {label}", anchor=anchor, fill="white",
-                              font=("Segoe UI", 13, "bold"))
+            col = self.DONE_COLOR if done else self.STEP_COLORS[i % 3]
+            is_cur = i == current
+            # target ring + dot: exactly where to click
+            r = 16 + (8 * ph if is_cur else 0)
+            c.create_oval(x - r, y - r, x + r, y + r, outline=col, width=4 if is_cur else 2)
+            c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=col, outline="white")
+            # pointer: the current one glides in from your mouse / the previous step
+            tip = (x, y)
+            if is_cur and self.arrow_from:
+                p = min(1.0, (time.time() - self.arrow_t0) / 0.6)
+                p = 1 - (1 - p) ** 3
+                tip = (self.arrow_from[0] + (x - self.arrow_from[0]) * p,
+                       self.arrow_from[1] + (y - self.arrow_from[1]) * p)
+            if is_cur:
+                self.arrow_tip = tip
+            k = 2.0 if is_cur else 1.5
+            self._cursor(c, tip, col, k)
+            # name-tag pill next to the pointer
+            text = ("✓ " if done else f"{i + 1}  ") + label
+            t = c.create_text(0, 0, text=text, anchor="nw", fill="white",
+                              font=("Segoe UI", 13 if is_cur else 11, "bold"))
             x1, y1, x2, y2 = c.bbox(t)
-            bg = c.create_rectangle(x1 - 8, y1 - 5, x2 + 8, y2 + 5, fill="#1b1b1b", outline=col, width=2)
+            tw, th = x2 - x1, y2 - y1
+            px = tip[0] + 14 * k
+            if px + tw + 24 > W:
+                px = tip[0] - tw - 30
+            py = min(max(tip[1] + 20 * k, 4), H - th - 14)
+            c.coords(t, px + 12, py + 5)
+            bg = self._pill(c, px, py, px + tw + 24, py + th + 10, col)
             c.tag_lower(bg, t)
-
-        # big yellow pointer gliding to the current circle
-        if target:
-            tip = (target[0] + 18, target[1] + 18)
-            if self.arrow_from:
-                p = min(1.0, (time.time() - self.arrow_t0) / 0.7)
-                p = 1 - (1 - p) ** 3                                  # ease-out
-                tip = (self.arrow_from[0] + (tip[0] - self.arrow_from[0]) * p,
-                       self.arrow_from[1] + (tip[1] - self.arrow_from[1]) * p)
-            self.arrow_tip = tip
-            k = 2.4
-            pts = [v for (ax, ay) in self.ARROW for v in (tip[0] + ax * k, tip[1] + ay * k)]
-            c.create_polygon(pts, fill="#ffd400", outline="black", width=2)
 
         if self.status:
             text = self.status
             if text.endswith("..."):
                 text += f" {int(time.time() - self.status_t0)}s"
-            t = c.create_text(W // 2, H - 70, text=text, fill="white", font=("Segoe UI", 12))
+            t = c.create_text(W // 2, H - 70, text=text, fill="white", font=("Segoe UI", 12, "bold"))
             x1, y1, x2, y2 = c.bbox(t)
-            bg = c.create_rectangle(x1 - 10, y1 - 6, x2 + 10, y2 + 6, fill="#1b1b1b", outline="#555")
+            bg = self._pill(c, x1 - 16, y1 - 7, x2 + 16, y2 + 7, "#1b1b1b")
             c.tag_lower(bg, t)
         self.pulse += 1
         self.anim_job = self.root.after(40, self._draw)
-
 
 # --------------------------------------------------------------------------
 # App
@@ -729,6 +831,7 @@ class App:
             return
         if all(s["done"] for s in self.steps):
             self._schedule_advance()
+            self.on_ui(lambda: setattr(self.overlay, "status", "Got it - looking at the screen..."))
 
     def on_enter(self, _event=None):
         with self.lock:
@@ -893,9 +996,15 @@ class App:
         log(f"\nModel: {CC_MODEL or MODEL}  effort: {EFFORT}  voice: {'on' if VOICE_OUT else 'off'}\n")
         self.speaker.warm_up()
         threading.Thread(target=self.recorder.load, daemon=True).start()
+        if hasattr(self.brain, "prepare"):
+            mon = current_monitor()
+            size = capture(mon)[2]
+            threading.Thread(target=self.brain.prepare, args=(size,), daemon=True).start()
         threading.Thread(target=self.console_loop, daemon=True).start()
         self.root.mainloop()
         self.speaker.stop()
+        if hasattr(self.brain, "close"):
+            self.brain.close()
         os._exit(0)
 
     def demo(self):

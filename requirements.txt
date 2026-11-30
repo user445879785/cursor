@@ -7,3 +7,4 @@ keyboard
 faster-whisper
 edge-tts
 pynput
+kokoro-onnx

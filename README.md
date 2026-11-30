@@ -1,7 +1,7 @@
 # Screen Guide
 
 Ask Claude out loud (or type) how to do something in Revit, Advance Design, AutoCAD...
-It takes ONE screenshot, answers out loud, and draws a red circle + label where you
+It takes ONE screenshot, answers out loud, and draws a colored pointer with a name tag where you
 should click. You click; the circles don't block your mouse.
 
 ## One-time setup
@@ -9,9 +9,15 @@ should click. You click; the circles don't block your mouse.
 **Pro mode (default, uses your Claude Pro/Max subscription, no API key):**
 1. Open CMD, type `claude`, press Enter, then type `/login` and sign in with your
    Claude account. Close it with `/exit`.
-2. That's it. Screen Guide calls Claude Code in the background (`claude -p`) with only
-   a short prompt and the file-reading tool, so each question uses little of your limit.
-   Answers take about 5–8 s.
+2. Download the local voice (two files, ~120 MB) into a `voices` folder here:
+   ```
+   mkdir voices
+   curl -L -o voices/kokoro-v1.0.int8.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx
+   curl -L -o voices/voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
+   ```
+3. That's it. One Claude Code process stays running in the background and gets each
+   screenshot directly, so answers take about 2–3 s. It's restarted every 8 answers
+   (or when you type `new`) so old screenshots don't use up your limit.
 
 **API mode (optional, faster, pay-per-use):** put an API key from
 https://console.anthropic.com in a file `api_key.txt` in this folder (it's in `.gitignore`).
@@ -45,17 +51,20 @@ analysis. Add your own notes there; plain text is fine.
 
 ## Settings (environment variables, optional)
 - `GUIDE_CC_MODEL` = Pro mode model: `opus` (default) or `sonnet` (faster, lighter on limits)
-- `GUIDE_EFFORT` = `low` (default, ~5–8 s) / `medium` / `high` (slower, more careful)
+- `GUIDE_EFFORT` = `low` (default, ~2–3 s) / `medium` / `high` (slower, more careful)
 - `GUIDE_WHISPER` = `tiny` / `base` (default) / `small` (better with accents, slower)
 - `GUIDE_VOICE` = `0` to turn spoken answers off
-- `GUIDE_TTS_VOICE` = Microsoft neural voice name. Default `en-US-AndrewMultilingualNeural`;
+- `GUIDE_KOKORO_VOICE` = local voice: `am_michael` (default), `am_adam`, `af_heart`, `bm_george`...
+- `GUIDE_KOKORO_SPEED` = local voice speed (default `1.05`)
+- `GUIDE_TTS_VOICE` = online voice (only used if the local voice files are missing). Default `en-US-AndrewMultilingualNeural`;
   try `en-US-AvaMultilingualNeural`, `en-US-EmmaMultilingualNeural`, `en-GB-RyanNeural`
 - `GUIDE_TTS_RATE` = speaking speed, e.g. `+0%`, `+15%` (default `+5%`)
 
 ## Voice
-- Answers use a natural Microsoft neural voice (needs internet, usually ~1.5 s to start).
-  That service is sometimes slow (10 s); it then asks twice and plays whichever comes first.
-  There is no robotic fallback: if the voice can't be reached, you just read the text.
+- Answers use Kokoro, a natural neural voice that runs on your PC (offline, no server
+  waits). It speaks phrase by phrase, so the first words come in about 1 s.
+- If the voice files are missing it uses the Microsoft online neural voice instead.
+  There is never a robotic fallback.
 - Always English. It never talks over you: it only answers after you release F9,
   and pressing F9 (to talk again) or F8 cuts it off instantly.
 
