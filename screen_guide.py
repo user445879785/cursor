@@ -28,7 +28,9 @@ import tkinter as tk
 # --------------------------------------------------------------------------
 # Settings (override with environment variables if you like)
 # --------------------------------------------------------------------------
-MODEL = os.environ.get("GUIDE_MODEL", "claude-opus-5-5")
+GUIDE_MODE = os.environ.get("GUIDE_MODE", "").lower()     # "pro" (Claude Code, no API key) or "api"; auto if empty
+CC_MODEL = os.environ.get("GUIDE_CC_MODEL", "")            # Pro mode model alias, e.g. sonnet / opus; empty = your Claude Code default
+MODEL = os.environ.get("GUIDE_MODEL", "claude-opus-5-5")   # API mode model
 EFFORT = os.environ.get("GUIDE_EFFORT", "medium")          # low = faster, high = more careful
 WHISPER_MODEL = os.environ.get("GUIDE_WHISPER", "base")    # tiny / base / small (small = better accents, slower)
 VOICE_OUT = os.environ.get("GUIDE_VOICE", "1") != "0"      # 0 = no spoken answers
@@ -354,6 +356,104 @@ class Brain:
         self.history = []
 
 
+class ProBrain:
+    """Uses your Claude Pro/Max subscription through Claude Code's print mode (`claude -p`).
+    No API key. Claude Code gets only the Read tool and a short system prompt, so each
+    question stays small. One Claude Code session per task (F7 continues it, `new` resets)."""
+
+    MAX_TURNS_PER_TASK = 8      # start a fresh session after this, so old screenshots don't pile up
+
+    def __init__(self):
+        import shutil
+        self.exe = shutil.which("claude")
+        if not self.exe:
+            raise SystemExit("Claude Code ('claude') isn't installed or not on PATH.")
+        self.shots = os.path.join(HERE, "_shots")
+        os.makedirs(self.shots, exist_ok=True)
+        self.session = None
+        self.turns = 0
+        self.n = 0
+
+    def ask(self, question, png, size):
+        import uuid
+        W, H = size
+        # fresh file each time (old ones deleted) so Claude never re-reads a stale image
+        for f in os.listdir(self.shots):
+            try:
+                os.remove(os.path.join(self.shots, f))
+            except OSError:
+                pass
+        self.n += 1
+        path = os.path.join(self.shots, f"screen_{self.n}.png").replace("\\", "/")
+        with open(path, "wb") as f:
+            f.write(png)
+
+        if self.turns >= self.MAX_TURNS_PER_TASK:
+            self.reset()
+        cmd = [self.exe, "-p",
+               f"Current screenshot: {path} ({W}x{H} px). Read it first.\n\nUser: {question}",
+               "--system-prompt", SYSTEM.format(W=W, H=H) +
+               "\nAlways Read the screenshot file named in the message before answering.",
+               "--tools", "Read", "--allowedTools", "Read",
+               "--strict-mcp-config", "--disable-slash-commands",
+               "--json-schema", json.dumps(SCHEMA),
+               "--output-format", "json",
+               "--effort", EFFORT]
+        if CC_MODEL:
+            cmd += ["--model", CC_MODEL]
+        if self.session:
+            cmd += ["--resume", self.session]
+        else:
+            self.session = str(uuid.uuid4())
+            cmd += ["--session-id", self.session]
+
+        try:
+            p = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=180, creationflags=subprocess.CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            self.reset()
+            return {"say": "Claude took too long. Try again.", "steps": [], "done": False}
+        try:
+            out = json.loads(p.stdout)
+        except json.JSONDecodeError:
+            self.reset()
+            return {"say": "Claude Code gave an unexpected answer.", "steps": [], "done": False,
+                    "_err": (p.stdout or p.stderr)[-400:]}
+
+        if out.get("is_error"):
+            msg = str(out.get("result", ""))
+            self.reset()
+            if "login" in msg.lower():
+                return {"say": "Claude Code isn't logged in. Open a command window, type claude, then slash login.",
+                        "steps": [], "done": False, "_err": msg}
+            if "limit" in msg.lower():
+                return {"say": "You've hit your Claude usage limit for now.", "steps": [], "done": False, "_err": msg}
+            return {"say": "Claude Code reported an error.", "steps": [], "done": False, "_err": msg}
+
+        data = out.get("structured_output")
+        if not isinstance(data, dict):
+            try:
+                data = json.loads(out.get("result", ""))
+            except (json.JSONDecodeError, TypeError):
+                return {"say": str(out.get("result", ""))[:300], "steps": [], "done": False}
+        self.turns += 1
+        u = out.get("usage") or {}
+        data["_usage"] = (f"Pro: in {u.get('input_tokens', 0)} + cached {u.get('cache_read_input_tokens', 0)}"
+                          f" / out {u.get('output_tokens', 0)} tokens, turn {self.turns}")
+        return data
+
+    def reset(self):
+        self.session = None
+        self.turns = 0
+
+
+def make_brain():
+    has_key = os.environ.get("ANTHROPIC_API_KEY") or os.path.exists(os.path.join(HERE, "api_key.txt"))
+    mode = GUIDE_MODE or ("api" if has_key else "pro")
+    log(f"Mode: {'API key' if mode == 'api' else 'Claude Pro subscription (via Claude Code)'}")
+    return Brain() if mode == "api" else ProBrain()
+
+
 # --------------------------------------------------------------------------
 # Overlay: transparent, always on top, clicks pass through it
 # --------------------------------------------------------------------------
@@ -448,7 +548,7 @@ class App:
         self.recording = False
         self.busy = False
         self.mon = current_monitor()
-        self.brain = None if demo else Brain()
+        self.brain = None if demo else make_brain()
         self.root.after(50, self._pump)
 
     # ---- thread helpers ----
