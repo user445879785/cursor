@@ -1,8 +1,11 @@
 # Screen Guide
 
 Ask Claude out loud (or type) how to do something in Revit, Advance Design, AutoCAD...
-It takes ONE screenshot, answers out loud, and draws a colored pointer with a name tag where you
-should click. You click; the circles don't block your mouse.
+Claude looks at ONE screenshot and plans the whole task at once. A colored pointer with a
+name tag shows where to click. When you click it, the next step appears right away:
+the app finds the next button or menu item on screen by itself (Windows UI Automation),
+without asking Claude again. Claude is only asked again if a step can't be found, or
+when you ask something new.
 
 ## One-time setup
 
@@ -28,8 +31,8 @@ Double-click `run.bat`.
 
 | Key | What it does |
 |---|---|
-| **Hold F9** | Talk while holding it; release to send. |
-| *(click the red circle)* | It sees you clicked, ticks the step green and looks at the new screen by itself. |
+| **Hold F9** | Talk while holding it (your words appear live on screen); release to send. |
+| *(click the pointer)* | Ticks the step green and shows the next one at once (~1 s, no thinking). |
 | **F6** | Do the current step for me (it clicks / double-clicks / right-clicks / types in your place). |
 | **F10** | Wrong! Look again and try something else. |
 | **F7** | "What's next?" by hand (rarely needed now) |
@@ -38,9 +41,10 @@ Double-click `run.bat`.
 | `new` | Forget the current task, start a new one |
 | `q` | Quit |
 
-Circles are numbered 1, 2, 3 (max 3, and only when they're all on screen at once).
-Red = do this now, orange = after that, green ✓ = done. A big yellow arrow glides to the
-current circle. For a "Type ..." step, click the field, type, and press Enter to move on.
+Pointers are numbered 1, 2, 3 (max 3, only when they're all on screen at once):
+pink = do this now, then blue, then purple; green ✓ = done. The current pointer glides
+over from your mouse. The whole plan is listed bottom-right and ticks off as you go.
+For a "Type ..." step, click the field, type, and press Enter to move on.
 
 `run.bat --demo` draws two test circles near your mouse: click them to see them tick off.
 
