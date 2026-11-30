@@ -4,3 +4,4 @@ __pycache__/
 _shots/
 voices/
 learned.json
+crash.log

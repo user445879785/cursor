@@ -28,6 +28,8 @@ import sys
 import threading
 import time
 import tkinter as tk
+import faulthandler
+import traceback
 
 # --------------------------------------------------------------------------
 # Settings (override with environment variables if you like)
@@ -413,7 +415,7 @@ sending them to a random button. Never invent buttons. If the software can't do 
 - If the user says your last step was wrong, don't repeat it; look again and try another way.
 - If the task is finished, set done=true and steps=[].
 - "next_task" = the logical next thing they will probably want after this task, as a short instruction in English (e.g. "Check the axial loads in the results table"), or "" if nothing obvious.
-- For typing, make the field its own step with the label "Type <exact text>" and the field's label as target.
+- For typing, make the field its own step with the label "Type <exact text>", the field's label as target, and "text" = the EXACT characters to type (it is typed for them). Never a placeholder or description like "combination name" or "value": if the user didn't say what to type, choose a sensible real value yourself (e.g. a combination name like "ULS 1.35G+1.5Q", a level name like "Level 1"). "text" = "" for non-typing steps. "x","y" of a typing step = the center of the input box itself (not its label); for a grid/table cell, the center of that cell.
 - "why" = "" normally. Only when the message says TUTORIAL MODE: one short spoken sentence per step that teaches what this step does or why it is needed (e.g. "This opens the load case settings."), in English.
 """
 
@@ -451,8 +453,9 @@ SCHEMA = {
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
                     "why": {"type": "string"},
+                    "text": {"type": "string"},
                 },
-                "required": ["label", "target", "kind", "changes_screen", "visible", "x", "y", "why"],
+                "required": ["label", "target", "kind", "changes_screen", "visible", "x", "y", "why", "text"],
                 "additionalProperties": False,
             },
         },
@@ -1001,16 +1004,47 @@ class Finder:
         except Exception:
             self.ok = False
         while True:
-            done, box = self.jobs.get()
-            box["r"] = self._snapshot() if self.ok else []
+            done, box, fn = self.jobs.get()
+            try:
+                box["r"] = fn() if self.ok else None
+            except Exception:
+                box["r"] = None
             done.set()
+
+    def _run(self, fn, timeout=4):
+        done, box = threading.Event(), {}
+        self.jobs.put((done, box, fn))
+        done.wait(timeout)
+        return box.get("r")
+
+    def focus_editable(self):
+        """True if keyboard focus is in a text box (so typing can't trigger buttons/shortcuts),
+        False if it's somewhere else, None if unknown."""
+        def job():
+            import uiautomation as auto
+            c = auto.GetFocusedControl()
+            if c is None:
+                return None
+            ct = c.ControlType
+            if ct in (auto.ControlType.EditControl, auto.ControlType.DocumentControl):
+                try:
+                    return not c.GetValuePattern().IsReadOnly
+                except Exception:
+                    return True
+            if ct == auto.ControlType.ComboBoxControl:
+                try:
+                    return not c.GetValuePattern().IsReadOnly
+                except Exception:
+                    return False
+            return False
+        r = self._run(job, 2)
+        if r is not None:
+            return r
+        return _win32_focus_is_edit()
 
     def snapshot(self):
         """All named, visible elements of the app in front (incl. its open menus/dialogs)."""
-        done, box = threading.Event(), {}
-        self.jobs.put((done, box))
-        done.wait(4)
-        return box.get("r", [])
+        return self._run(self._snapshot) or []
 
     def _snapshot(self):
         out = []
@@ -1090,6 +1124,29 @@ def _type_text(label):
     if len(t) >= 2 and t[0] in "\"'“" and t[-1] in "\"'”":
         t = t[1:-1]
     return t
+
+
+def _win32_focus_is_edit():
+    """Fallback: is the focused window an edit control? None if unknown."""
+    try:
+        class GUITHREADINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_ulong), ("flags", ctypes.c_ulong),
+                        ("hwndActive", ctypes.c_void_p), ("hwndFocus", ctypes.c_void_p),
+                        ("hwndCapture", ctypes.c_void_p), ("hwndMenuOwner", ctypes.c_void_p),
+                        ("hwndMoveSize", ctypes.c_void_p), ("hwndCaret", ctypes.c_void_p),
+                        ("rcCaret", ctypes.c_long * 4)]
+        gi = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+        if not ctypes.windll.user32.GetGUIThreadInfo(0, ctypes.byref(gi)):
+            return None
+        if gi.hwndCaret:                       # a blinking text cursor = a text box
+            return True
+        if not gi.hwndFocus:
+            return None
+        buf = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetClassNameW(ctypes.c_void_p(gi.hwndFocus), buf, 256)
+        return "edit" in buf.value.lower()
+    except Exception:
+        return None
 
 
 def foreground_app():
@@ -1232,6 +1289,10 @@ class App:
         s = {"label": st.get("label", ""), "target": st.get("target", ""), "kind": st.get("kind", "other"),
              "changes_screen": bool(st.get("changes_screen", True)), "xy": xy, "x": 0, "y": 0, "done": False,
              "why": (st.get("why") or "").strip()}
+        if _verb(s["label"]) == "type":
+            lab = s["label"][4:].strip()
+            quoted = len(lab) >= 2 and lab[0] in "\"'“" and lab[-1] in "\"'”"
+            s["text"] = (st.get("text") or "").strip() or (_type_text(s["label"]) if quoted else "")
         if xy:                                   # put Claude's guess exactly on the real button
             real = Finder.find(elems, s["target"], s["kind"], mon, near=xy, max_dist=120)
             if real:
@@ -1465,11 +1526,46 @@ class App:
         else:
             mouse.click(Button.left, 1)
         if verb == "type":
-            time.sleep(0.15)
-            Keys().type(_type_text(s["label"]))
+            if not self._type_into_field(s, mouse, Button, Keys):
+                return                           # left to the user (wait_enter is set)
         with self.lock:
             if self.cur is not None and self.plan[self.cur] is s and not s["done"]:
                 self._accept(self.cur, typed=True)
+
+    def _type_into_field(self, s, mouse, Button, Keys):
+        """Type the step's text, but only if a text box has the focus: in a dialog, letters typed
+        anywhere else press buttons (e.g. E = Export to Excel). True if it was typed."""
+        text = s.get("text", "")
+        ok = None
+        if text:
+            time.sleep(0.2)
+            ok = self.finder.focus_editable()
+            if not ok:                           # grid cells usually need a double-click to edit
+                mouse.click(Button.left, 2)
+                time.sleep(0.25)
+                ok = self.finder.focus_editable()
+        if text and ok:
+            from pynput.keyboard import Key
+            k = Keys()
+            with k.pressed(Key.ctrl):            # replace what's there
+                k.press("a")
+                k.release("a")
+            time.sleep(0.05)
+            k.type(text)
+            log(f"  (typed: {text})")
+            return True
+        what = f'"{text}"' if text else "the name / value you want"
+        log(f"  (not typing by myself: {'no text box has the focus' if text else 'I was not told what to type'}"
+            f" - type {what} yourself, then press Enter)")
+        with self.lock:
+            if self.cur is None or self.plan[self.cur] is not s or s["done"]:
+                return False
+            s["done"], self.armed, self.wait_enter = True, False, True
+            self.token += 1
+        self.on_ui(lambda: self.overlay.set_status(f"Click in the box, type {what}, then press Enter"))
+        self.speaker.say(f"Please click in the box and type {text if text else 'the name you want'}, "
+                         "then press Enter.")
+        return False
 
     # ---- talking: hold F9 ----
     def talk_down(self, _event=None):
@@ -1711,7 +1807,26 @@ class App:
         self.speaker.stop()
 
 
+def _crash_log():
+    """Write any crash (Python or native) to crash.log so a silent exit can be explained."""
+    path = os.path.join(HERE, "crash.log")
+    f = open(path, "a", encoding="utf-8")
+    f.write(f"\n==== start {time.strftime('%Y-%m-%d %H:%M:%S')} ====\n")
+    f.flush()
+    faulthandler.enable(file=f, all_threads=True)
+
+    def hook(kind, tb_text):
+        f.write(f"[{time.strftime('%H:%M:%S')}] {kind}\n{tb_text}\n")
+        f.flush()
+        print(f"\n  ERROR ({kind}) - details saved in crash.log:\n{tb_text}", flush=True)
+
+    sys.excepthook = lambda t, v, tb: hook("main", "".join(traceback.format_exception(t, v, tb)))
+    threading.excepthook = lambda a: hook(f"thread {a.thread.name if a.thread else '?'}", "".join(
+        traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
+
+
 if __name__ == "__main__":
+    _crash_log()
     if "--demo" in sys.argv:
         App(demo=True).demo()
     else:
