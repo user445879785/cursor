@@ -32,6 +32,8 @@ MODEL = os.environ.get("GUIDE_MODEL", "claude-opus-5-5")
 EFFORT = os.environ.get("GUIDE_EFFORT", "medium")          # low = faster, high = more careful
 WHISPER_MODEL = os.environ.get("GUIDE_WHISPER", "base")    # tiny / base / small (small = better accents, slower)
 VOICE_OUT = os.environ.get("GUIDE_VOICE", "1") != "0"      # 0 = no spoken answers
+TTS_VOICE = os.environ.get("GUIDE_TTS_VOICE", "en-US-AndrewMultilingualNeural")  # or en-US-AvaMultilingualNeural, en-GB-RyanNeural
+TTS_RATE = os.environ.get("GUIDE_TTS_RATE", "+5%")
 KEY_TALK, KEY_NEXT, KEY_CLEAR = "f9", "f7", "f8"
 OVERLAY_SECONDS = 25        # circles disappear after this long
 HISTORY_TURNS = 6           # how many earlier Q/A pairs Claude remembers (text only, no old images)
@@ -149,10 +151,22 @@ class Recorder:
 # Voice out (Windows built-in speech, no install)
 # --------------------------------------------------------------------------
 class Speaker:
+    """Natural Microsoft neural voice (edge-tts, needs internet).
+    Falls back to the built-in Windows voice if that fails.
+    It only ever speaks AFTER you've sent your question, and pressing F9/F8 cuts it off,
+    so it never talks over you."""
+
     def __init__(self):
         self.proc = None
+        self.gen = 0          # bumps on every stop/say so stale audio never plays
 
     def stop(self):
+        self.gen += 1
+        try:
+            import sounddevice as sd
+            sd.stop()
+        except Exception:
+            pass
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
         self.proc = None
@@ -161,6 +175,59 @@ class Speaker:
         if not VOICE_OUT or not text:
             return
         self.stop()
+        gen = self.gen
+        threading.Thread(target=self._neural, args=(text, gen), daemon=True).start()
+
+    def _neural(self, text, gen):
+        try:
+            import asyncio
+            import av
+            import edge_tts
+            import numpy as np
+            import sounddevice as sd
+
+            async def fetch():
+                mp3 = bytearray()
+                async for chunk in edge_tts.Communicate(text, TTS_VOICE, rate=TTS_RATE).stream():
+                    if chunk["type"] == "audio":
+                        mp3 += chunk["data"]
+                return bytes(mp3)
+
+            mp3 = asyncio.run(asyncio.wait_for(fetch(), 8))
+            if gen != self.gen:
+                return
+            container = av.open(io.BytesIO(mp3))
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=24000)
+            parts = []
+            for frame in container.decode(audio=0):
+                for f in resampler.resample(frame):
+                    parts.append(f.to_ndarray().reshape(-1))
+            container.close()
+            if gen != self.gen or not parts:
+                return
+            sd.play(np.concatenate(parts), 24000)
+        except Exception as e:
+            if gen == self.gen:
+                log(f"  (neural voice unavailable: {e.__class__.__name__}; using Windows voice)")
+                self._windows(text)
+
+    def warm_up(self):
+        """First neural-voice request is slow (connection setup); do it silently at startup."""
+        def run():
+            try:
+                import asyncio
+                import edge_tts
+
+                async def f():
+                    async for _ in edge_tts.Communicate("ready", TTS_VOICE).stream():
+                        pass
+                asyncio.run(asyncio.wait_for(f(), 20))
+            except Exception:
+                pass
+        if VOICE_OUT:
+            threading.Thread(target=run, daemon=True).start()
+
+    def _windows(self, text):
         ps = ("[Console]::InputEncoding=[Text.Encoding]::UTF8;"
               "Add-Type -AssemblyName System.Speech;"
               "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
@@ -507,6 +574,7 @@ class App:
         keyboard.add_hotkey(KEY_CLEAR, self.clear)
         log(__doc__.split("Run:")[0].strip())
         log(f"\nModel: {MODEL}  effort: {EFFORT}  voice: {'on' if VOICE_OUT else 'off'}\n")
+        self.speaker.warm_up()
         threading.Thread(target=self.console_loop, daemon=True).start()
         self.root.mainloop()
         self.speaker.stop()

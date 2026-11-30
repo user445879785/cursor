@@ -32,6 +32,15 @@ Circles vanish after 25 s.
 - `GUIDE_EFFORT` = `low` (faster) / `medium` (default) / `high` (more careful)
 - `GUIDE_WHISPER` = `tiny` / `base` (default) / `small` (better with accents, slower)
 - `GUIDE_VOICE` = `0` to turn spoken answers off
+- `GUIDE_TTS_VOICE` = Microsoft neural voice name. Default `en-US-AndrewMultilingualNeural`;
+  try `en-US-AvaMultilingualNeural`, `en-US-EmmaMultilingualNeural`, `en-GB-RyanNeural`
+- `GUIDE_TTS_RATE` = speaking speed, e.g. `+0%`, `+15%` (default `+5%`)
+
+## Voice
+- Answers use a natural Microsoft neural voice (needs internet, about 1 s to start).
+  If it's unreachable for 8 s, it falls back to the built-in Windows voice.
+- It never talks over you: it only answers after you press F9 the second time,
+  and pressing F9 (to talk again) or F8 cuts it off instantly.
 
 ## Cost
 A screenshot is only sent when you press F9/F7 or type, never in the background.
