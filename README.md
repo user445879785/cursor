@@ -42,6 +42,8 @@ Double-click `run.bat`.
 | **F8** | Clear circles / stop the voice |
 | Type in the black window + Enter | Ask by typing instead |
 | `new` | Forget the current task, start a new one |
+| `model opus` / `model sonnet` / `model haiku` | Switch the AI model right away (memory is kept). Sonnet = default, Opus = smarter but slower, Haiku = fastest but weaker. |
+| `effort low` / `effort medium` / `effort high` | How long it thinks before answering (low = faster). |
 | `q` | Quit |
 
 How a step goes:

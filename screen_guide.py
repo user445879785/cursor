@@ -12,6 +12,7 @@ Hotkeys (global, work while any app is focused):
   F1   tutorial mode on/off: it explains each step AND clicks / types it for you
 In this CMD window you can also TYPE a question and press Enter.
 Empty Enter = same as F7. Type  new  for a new task,  q  to quit.
+Change the AI:  model opus / model sonnet / model haiku     effort low / medium / high
 
 Run:  run.bat   (or: .venv\\Scripts\\python screen_guide.py)
 Test the overlay without the API:  run.bat --demo
@@ -213,10 +214,13 @@ class Speaker:
         self._make_lock = threading.Lock()
         self.cache = {}       # text -> (audio, sample rate)
         self._tick = None
+        self.idle = threading.Event()   # set when nothing is being said
+        self.idle.set()
 
     # ---- control ----
     def stop(self):
         self.gen += 1
+        self.idle.set()
         try:
             import sounddevice as sd
             sd.stop()
@@ -231,6 +235,7 @@ class Speaker:
             return
         self.stop()
         gen = self.gen
+        self.idle.clear()
         threading.Thread(target=self._speak, args=(text, gen, on_done), daemon=True).start()
 
     def warm_up(self):
@@ -318,7 +323,17 @@ class Speaker:
                 out[-1] += " " + p
             else:
                 out.append(p)
-        return [p for p in out if p]
+        # The local voice needs ~0.5 s for 4 words but ~1.5 s for a long phrase, so the FIRST
+        # chunk is only a few words (sound starts fast) and the rest is cut so each chunk is
+        # made while the one before it plays. Up to 6 words (step labels) stay whole.
+        short = []
+        for p in out:
+            words, limit = p.split(), (4 if not short else 9)
+            while len(words) > limit + 2:
+                short.append(" ".join(words[:limit]))
+                words, limit = words[limit:], 9
+            short.append(" ".join(words))
+        return [p for p in short if p]
 
     def _speak(self, text, gen, on_done):
         try:
@@ -345,6 +360,8 @@ class Speaker:
                 sd.play(item[0], item[1])
                 sd.wait()
         finally:
+            if gen == self.gen:
+                self.idle.set()
             if on_done:
                 on_done()
 
@@ -715,7 +732,7 @@ class ProBrain:
             result, box = None, {}
 
             def read():
-                buf, sent = "", 0
+                buf, sent, said = "", 0, False
                 for line in p.stdout:
                     try:
                         ev = json.loads(line)
@@ -724,13 +741,13 @@ class ProBrain:
                     if ev.get("type") == "stream_event":     # the plan as it's being written
                         e = ev.get("event", {})
                         if e.get("type") == "content_block_start":
-                            buf, sent = "", 0
+                            buf, sent, said = "", 0, False
                         d = e.get("delta") or {}
                         if on_partial and d.get("type") == "input_json_delta":
                             buf += d.get("partial_json", "")
                             say, steps = _partial_plan(buf)
-                            if say and len(steps) > sent:
-                                sent = len(steps)
+                            if say and (len(steps) > sent or not said):
+                                said, sent = True, len(steps)     # sentence first (voice starts), then each step
                                 try:
                                     on_partial(say, steps)
                                 except Exception as ex:
@@ -1384,7 +1401,7 @@ class App:
         return text
 
     # ---- showing one step: glide while speaking, circle when done speaking ----
-    def _present(self, i, pos, intro=None):
+    def _present(self, i, pos, intro=None, spoken=False):
         with self.lock:
             self.token += 1
             token, gen = self.token, self.plan_gen
@@ -1405,7 +1422,10 @@ class App:
                 self.armed = True                # your click counts at once, even while it talks
         self.on_ui(lambda: (self.overlay.present(mon, cur, None, counter, start, seconds),
                             self.overlay.arm()))
-        self.speaker.say(text, on_done=lambda: self._arm(token))
+        if spoken:                               # already talking (started as soon as Claude wrote it)
+            threading.Thread(target=lambda: (self.speaker.idle.wait(30), self._arm(token)), daemon=True).start()
+        else:
+            self.speaker.say(text, on_done=lambda: self._arm(token))
         threading.Thread(target=self._look_ahead, args=(i, token, gen), daemon=True).start()
 
     def _line(self, s):
@@ -1807,7 +1827,7 @@ class App:
             gen = self.plan_gen
             with self.lock:
                 self.plan, self.streaming, self.shot_valid = [], True, True
-            st = {"n": 0, "started": False}
+            st = {"n": 0, "started": False, "spoke": False}
             t0 = time.time()
 
             def take(steps):
@@ -1826,13 +1846,24 @@ class App:
                 pos = self._locate(0, elems())
                 if pos:
                     log(f"   (step 1 ready after {time.time() - t0:.1f}s - showing it while Claude finishes)")
-                    threading.Thread(target=self._present, args=(0, pos, say), daemon=True).start()
+                    threading.Thread(target=self._present, args=(0, pos, say, st["spoke"]), daemon=True).start()
                 else:
                     self.on_ui(lambda: self.overlay.set_status(
                         "I can't see step 1 on screen - press F7 to look again", thinking=False))
-                    self.speaker.say(say)
+                    if not st["spoke"]:
+                        self.speaker.say(say)
+
+            def speak_now(say):
+                """Start talking the moment the sentence is written - don't wait for step 1."""
+                if st["spoke"] or gen != self.plan_gen:
+                    return
+                st["spoke"] = True
+                log(f"   (speaking after {time.time() - t0:.1f}s)")
+                self.speaker.say(say)
 
             def on_partial(say, steps):
+                if say:
+                    speak_now(say)
                 take(steps)
                 if say and steps:
                     start(say)
@@ -1858,18 +1889,49 @@ class App:
             if self.plan:
                 start(say)
             elif data.get("done"):
+                if st["spoke"]:
+                    self.speaker.idle.wait(15)           # let the sentence finish before "Done"
                 self._finish()
             else:
                 self.on_ui(lambda: self.overlay.status_only(mon, say) if say else self.overlay.hide())
-                self.speaker.say(say, on_done=lambda: threading.Timer(
+                hide_later = lambda: threading.Timer(
                     4, lambda: self.on_ui(lambda: self.overlay.hide() if self.cur is None and not self.busy
-                                          else None)).start())
+                                          else None)).start()
+                if st["spoke"]:
+                    threading.Thread(target=lambda: (self.speaker.idle.wait(30), hide_later()), daemon=True).start()
+                else:
+                    self.speaker.say(say, on_done=hide_later)
         except Exception as e:
             log(f"  Error: {e!r}")
             self.on_ui(self.overlay.hide)
         finally:
             self.streaming = False
             self.busy = False
+
+    def set_ai(self, what, value):
+        """`model opus|sonnet|haiku|<full id>` or `effort low|medium|high` - takes effect at once."""
+        global CC_MODEL, MODEL, EFFORT
+        if what == "effort":
+            if value not in ("low", "medium", "high", "xhigh", "max"):
+                return log("  (effort must be low, medium or high)")
+            EFFORT = value
+            if self.brain:
+                self.brain.effort = value
+        else:
+            if isinstance(self.brain, ProBrain):
+                CC_MODEL = value
+            else:
+                MODEL = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5",
+                         "haiku": "claude-haiku-5-5"}.get(value, value)
+        for b in (self.brain, self.checker):     # restart Claude with the new setting (memory is kept by the app)
+            if isinstance(b, ProBrain):
+                with b.lock:
+                    b._kill(b.proc)
+                    b._kill(b.spare)
+                    b.proc = b.spare = None
+                if b.size:
+                    threading.Thread(target=b.prepare, args=(b.size,), daemon=True).start()
+        log(f"  (now using model: {CC_MODEL if isinstance(self.brain, ProBrain) else MODEL}, effort: {EFFORT})")
 
     # ---- typed input ----
     def console_loop(self):
@@ -1881,6 +1943,10 @@ class App:
             if line.lower() in ("q", "quit", "exit"):
                 self.on_ui(self.root.destroy)
                 return
+            words = line.lower().split()
+            if len(words) == 2 and words[0] in ("model", "effort"):
+                self.set_ai(*words)
+                continue
             if line.lower() in ("new", "reset"):
                 self.brain.reset()
                 self.clear()
