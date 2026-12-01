@@ -46,9 +46,13 @@ TTS_VOICE = os.environ.get("GUIDE_TTS_VOICE", "en-US-AndrewMultilingualNeural") 
 TTS_RATE = os.environ.get("GUIDE_TTS_RATE", "+5%")
 KOKORO_VOICE = os.environ.get("GUIDE_KOKORO_VOICE", "am_michael")  # local voice: am_michael, am_adam, af_heart, bm_george...
 KOKORO_SPEED = float(os.environ.get("GUIDE_KOKORO_SPEED", "1.3"))
+EXPERT_MODEL = os.environ.get("GUIDE_EXPERT_MODEL", "opus")   # after F10 (wrong), a stronger model takes the retry
+EXPERT_EFFORT = os.environ.get("GUIDE_EXPERT_EFFORT", "high")
 CHECK_CLICKS = os.environ.get("GUIDE_CHECK", "1") != "0"   # 1 = look at the screen 1 s after each click, fix the plan if it went wrong
 CHECK_EFFORT = os.environ.get("GUIDE_CHECK_EFFORT", "low")  # the after-click check is quick: low effort
 CHECK_DELAY = float(os.environ.get("GUIDE_CHECK_DELAY", "1.0"))  # seconds after your click for the 2nd screenshot
+WEB_LOOKUP = os.environ.get("GUIDE_WEB", "1") != "0"      # 1 = Claude may search the program's online help when unsure
+ZOOM = os.environ.get("GUIDE_ZOOM", "1") != "0"           # 1 = also send sharp enlarged crops of the toolbar (small icons)
 KEY_TALK, KEY_NEXT, KEY_CLEAR, KEY_DO, KEY_WRONG, KEY_TUTOR = "f9", "f7", "f8", "f6", "f10", "f1"
 CLICK_RADIUS = 45          # a click this close (px) to a circle counts as "clicked it"
 OVERLAY_SECONDS = 90        # circles disappear after this long
@@ -73,7 +77,11 @@ except Exception:
 
 
 def log(msg):
-    print(msg, flush=True)
+    try:
+        print(msg, flush=True)
+    except UnicodeEncodeError:               # a console that can't show some character
+        enc = sys.stdout.encoding or "ascii"
+        print(str(msg).encode(enc, "replace").decode(enc), flush=True)
 
 
 # --------------------------------------------------------------------------
@@ -136,6 +144,64 @@ def encode(img):
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return buf.getvalue(), scale, img.size
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+def _zoom_crop(img, box, scale, mag=1.5):
+    """Sharp crop of the full-resolution screenshot (box in monitor pixels), enlarged mag times.
+    Its magenta ticks are labelled in the MAIN (downscaled) screenshot's coordinates, so Claude
+    can read an icon's x,y straight off them."""
+    from PIL import Image, ImageDraw
+    l, t, r, b = box
+    crop = img.crop(box).resize((round((r - l) * mag), round((b - t) * mag)), Image.LANCZOS)
+    d = ImageDraw.Draw(crop)
+    k = mag / scale                                   # zoom pixels per main-screenshot pixel
+    for X in range((int(l * scale) // 25 + 1) * 25, int(r * scale), 25):
+        x = round((X / scale - l) * mag)
+        d.line([(x, 0), (x, 10 if X % 50 == 0 else 5)], fill=(255, 0, 255), width=1)
+        if X % 50 == 0:
+            d.text((x + 2, 10), str(X), fill=(255, 0, 255))
+    for Y in range((int(t * scale) // 25 + 1) * 25, int(b * scale), 25):
+        y = round((Y / scale - t) * mag)
+        d.line([(0, y), (10 if Y % 50 == 0 else 5, y)], fill=(255, 0, 255), width=1)
+        if Y % 50 == 0:
+            d.text((12, y - 5), str(Y), fill=(255, 0, 255))
+    del k
+    buf = io.BytesIO()
+    crop.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def zoom_crops(img, mon, scale, around_cursor=False):
+    """Enlarged crops of the toolbar/ribbon strip of the window in front (where the small
+    unnamed icons are), in pieces <= 1000 px wide; optionally also the area around the mouse."""
+    if not ZOOM or scale > 0.9:
+        return []
+    W, H = img.size
+    out = []
+    try:
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        rc = _RECT()
+        if hwnd and ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            l, t = max(0, rc.left - mon["left"]), max(0, rc.top - mon["top"])
+            r, b = min(W, rc.right - mon["left"]), min(H, rc.top - mon["top"] + 230)
+            if r - l > 200 and b - t > 60:
+                n = -(-(r - l) // 1000)
+                step = -(-(r - l) // n)
+                for x0 in range(l, r, step):
+                    out.append(_zoom_crop(img, (x0, t, min(r, x0 + step), b), scale))
+    except Exception as e:
+        log(f"  (zoom crop skipped: {e!r})")
+    if around_cursor:
+        cx, cy = cursor_pos()
+        cx, cy = cx - mon["left"], cy - mon["top"]
+        if 0 <= cx < W and 0 <= cy < H:
+            l, t = max(0, cx - 350), max(0, cy - 220)
+            out.append(_zoom_crop(img, (l, t, min(W, l + 700), min(H, t + 440)), scale))
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -439,6 +505,29 @@ right-click Structure and create a subsystem." No coordinates, no markdown.
 - If you are not sure which element it is, say so honestly and point to the most likely one.
 - Don't guess a procedure: if you don't really know how the software does it, say so instead of \
 sending them to a random button. Never invent buttons. If the software can't do it, say so.
+- LOOK IT UP when unsure (only if you have the WebSearch / WebFetch tools): if you don't reliably know \
+how THIS program does the task, search the vendor's official help / manual first, then plan. In \
+specialist software (Advance Design, Robot, ETABS, Tekla, a Revit add-in...) this is REQUIRED whenever \
+your plan has steps that are not visible on the screen yet (menus, dialogs, context menus) and neither \
+SOFTWARE NOTES nor a path that WORKED before covers them: don't write hidden step names from memory. \
+Don't search for \
+things you know well (Windows, Excel basics, an obvious visible button). 1-3 quick lookups at most. \
+If the docs confirmed a procedure, put one short reusable fact in "doc_note", like \
+"Advance Design: levels are created as systems: right-click Structure > Create subsystem (source: <URL>)"; \
+otherwise doc_note = "". Never put guesses in doc_note.
+- ASK only when the request is truly ambiguous (two quite different tasks fit, or a choice you can't \
+sensibly make yourself, like which of several files or elements): then ask_user = true, steps = [], and \
+"say" = ONE short question. If a sensible default exists, don't ask: act. Otherwise ask_user = false. \
+The user's answer arrives in the next message; the goal stays in CONTEXT.
+- After the screenshot there may be ZOOM images: sharp, enlarged crops of the toolbar / ribbon (and \
+sometimes the area around the mouse) so small icons are readable. Their magenta tick labels are in the \
+MAIN screenshot's pixel coordinates: read an icon's x,y from those labels, never the zoom image's own pixels.
+- After the CONTEXT block there may be a SCREEN ELEMENTS list: the real controls Windows reports \
+for the app in front, as  text | kind | x,y  (x,y = center in THIS screenshot's pixels). It is exact, \
+the picture is not: when a step's target is in that list, copy its text EXACTLY into "target" and use its \
+x,y. Only use the screenshot for things not in the list (unnamed icons, the 3D/drawing view, canvas \
+points). Never invent a control name that is in neither the list nor the picture. Rows of kind \
+"icon (tooltip)" are icons without a caption, named by their tooltip / help text: use that text as target.
 - Every message starts with a CONTEXT block written by the app: the user's current goal, the \
 plan with the steps already done, and what happened recently (their questions, your answers, \
 their clicks, F10 = "that was wrong"). TRUST IT: it is your memory, even if earlier turns of this \
@@ -493,8 +582,10 @@ SCHEMA = {
         },
         "done": {"type": "boolean"},
         "next_task": {"type": "string"},
+        "ask_user": {"type": "boolean"},
+        "doc_note": {"type": "string"},
     },
-    "required": ["say", "steps", "done", "next_task"],
+    "required": ["say", "steps", "done", "next_task", "ask_user", "doc_note"],
     "additionalProperties": False,
 }
 
@@ -517,7 +608,10 @@ in image 2 (coordinates in image 2's pixels), toward the same goal from CONTEXT.
 
 CHECK_SCHEMA = json.loads(json.dumps(SCHEMA))
 CHECK_SCHEMA["properties"]["ok"] = {"type": "boolean"}
-CHECK_SCHEMA["required"] = ["ok"] + CHECK_SCHEMA["required"]
+for _k in ("ask_user", "doc_note"):                 # the checker never asks or looks things up
+    del CHECK_SCHEMA["properties"][_k]
+CHECK_SCHEMA["required"] = ["ok"] + [r for r in CHECK_SCHEMA["required"] if r not in ("ask_user", "doc_note")]
+WEB_TOOLS = ("WebSearch", "WebFetch")
 
 
 def _partial_plan(buf):
@@ -573,8 +667,9 @@ def _images(png):
 
 
 class Brain:
-    def __init__(self, system=None, schema=None, effort=None):
+    def __init__(self, system=None, schema=None, effort=None, model=None, web=False):
         self.system, self.schema, self.effort = system or SYSTEM, schema or SCHEMA, effort or EFFORT
+        self.model, self.web = model, web
         import anthropic
         key_file = os.path.join(HERE, "api_key.txt")
         if not os.environ.get("ANTHROPIC_API_KEY") and os.path.exists(key_file):
@@ -585,21 +680,32 @@ class Brain:
         self.anthropic = anthropic
         self.history = []   # text-only past turns
 
-    def ask(self, question, png, size, on_partial=None):
+    def ask(self, question, png, size, on_partial=None, on_tool=None):
         W, H = size
         messages = self.history + [{"role": "user", "content": _images(png) + [{"type": "text", "text": question}]}]
         a = self.anthropic
+        extra = {}
+        if self.web:                             # the program's online help, when Claude is unsure
+            extra["tools"] = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 3},
+                              {"type": "web_fetch_20260209", "name": "web_fetch", "max_uses": 2}]
         try:
-            resp = self.client.beta.messages.create(
-                model=MODEL,
-                max_tokens=16000,
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-                system=self.system.format(W=W, H=H),
-                output_config={"effort": self.effort,
-                               "format": {"type": "json_schema", "schema": self.schema}},
-                messages=messages,
-            )
+            for _ in range(4):                   # pause_turn = a long web lookup; let it continue
+                resp = self.client.beta.messages.create(
+                    model=self.model or MODEL,
+                    max_tokens=16000,
+                    betas=["server-side-fallback-2026-07-01"],
+                    fallbacks="default",
+                    system=self.system.format(W=W, H=H),
+                    output_config={"effort": self.effort,
+                                   "format": {"type": "json_schema", "schema": self.schema}},
+                    messages=messages,
+                    **extra,
+                )
+                if on_tool and any(b.type == "server_tool_use" for b in resp.content):
+                    on_tool("WebSearch")
+                if resp.stop_reason != "pause_turn":
+                    break
+                messages = messages + [{"role": "assistant", "content": resp.content}]
         except a.AuthenticationError:
             return {"say": "My API key is missing or wrong. Check api_key.txt.", "steps": [], "done": False}
         except a.RateLimitError:
@@ -611,7 +717,8 @@ class Brain:
 
         if resp.stop_reason == "refusal":
             return {"say": "Claude declined that request.", "steps": [], "done": False}
-        text = next((b.text for b in resp.content if b.type == "text"), "")
+        texts = [b.text for b in resp.content if b.type == "text"]
+        text = texts[-1] if texts else ""        # after a web lookup, the JSON is the last text
         try:
             data = json.loads(text)
         except json.JSONDecodeError:
@@ -638,9 +745,11 @@ class ProBrain:
     The process is replaced after MAX_TURNS_PER_TASK answers or when you type `new`,
     so old screenshots don't pile up. A spare process is started ahead of time."""
 
-    def __init__(self, system=None, schema=None, effort=None, max_turns=12):
+    def __init__(self, system=None, schema=None, effort=None, max_turns=12, model=None, web=False):
         import shutil
         self.system, self.schema, self.effort = system or SYSTEM, schema or SCHEMA, effort or EFFORT
+        self.model = model          # None = the global CC_MODEL (changed with `model ...`)
+        self.web = web              # may search / read the program's online help
         # Restarted after this many answers so old screenshots don't pile up. Nothing is
         # forgotten: every question carries the app's CONTEXT block (goal, plan, recent events).
         self.MAX_TURNS_PER_TASK = max_turns
@@ -672,11 +781,14 @@ class ProBrain:
         cmd = [self.exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                "--verbose", "--include-partial-messages",
                "--system-prompt", self.system.format(W=W, H=H),
-               "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
+               "--tools", ",".join(WEB_TOOLS) if self.web else "",
+               "--strict-mcp-config", "--disable-slash-commands",
                "--json-schema", json.dumps(self.schema),
                "--effort", self.effort]
-        if CC_MODEL:
-            cmd += ["--model", CC_MODEL]
+        if self.web:
+            cmd += ["--allowedTools", ",".join(WEB_TOOLS)]
+        if self.model or CC_MODEL:
+            cmd += ["--model", self.model or CC_MODEL]
         cmd += self.extra
         return subprocess.Popen(cmd, cwd=HERE, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
@@ -712,7 +824,7 @@ class ProBrain:
         self.turns = 0
         return self.proc
 
-    def ask(self, question, png, size, on_partial=None):
+    def ask(self, question, png, size, on_partial=None, on_tool=None):
         with self.lock:
             if self.turns >= self.MAX_TURNS_PER_TASK:
                 self._kill(self.proc)
@@ -742,6 +854,12 @@ class ProBrain:
                         e = ev.get("event", {})
                         if e.get("type") == "content_block_start":
                             buf, sent, said = "", 0, False
+                            name = (e.get("content_block") or {}).get("name", "")
+                            if on_tool and name in WEB_TOOLS:
+                                try:
+                                    on_tool(name)
+                                except Exception:
+                                    pass
                         d = e.get("delta") or {}
                         if on_partial and d.get("type") == "input_json_delta":
                             buf += d.get("partial_json", "")
@@ -759,7 +877,7 @@ class ProBrain:
 
             t = threading.Thread(target=read, daemon=True)
             t.start()
-            t.join(120)
+            t.join(240 if self.web else 120)
             result = box.get("r")
             if result is None:
                 self._kill(p)
@@ -788,7 +906,7 @@ class ProBrain:
                     self.proc = self.spare = None
                 self._retried = True
                 try:
-                    return self.ask(question, png, size, on_partial)
+                    return self.ask(question, png, size, on_partial, on_tool)
                 finally:
                     self._retried = False
             self.reset()
@@ -825,14 +943,18 @@ class ProBrain:
         self._kill(self.spare)
 
 
-def make_brain(checker=False):
+def make_brain(checker=False, expert=False):
     has_key = os.environ.get("ANTHROPIC_API_KEY") or os.path.exists(os.path.join(HERE, "api_key.txt"))
     mode = GUIDE_MODE or ("api" if has_key else "pro")
     if checker:      # second, separate Claude for the after-click check, so it never blocks the main one
         kw = dict(system=CHECK_SYSTEM, schema=CHECK_SCHEMA, effort=CHECK_EFFORT)
         return Brain(**kw) if mode == "api" else ProBrain(max_turns=6, **kw)
+    if expert:       # the F10 retry: stronger model, thinks longer
+        api_model = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}.get(EXPERT_MODEL, EXPERT_MODEL)
+        return (Brain(effort=EXPERT_EFFORT, model=api_model, web=WEB_LOOKUP) if mode == "api"
+                else ProBrain(effort=EXPERT_EFFORT, model=EXPERT_MODEL, max_turns=6, web=WEB_LOOKUP))
     log(f"Mode: {'API key' if mode == 'api' else 'Claude Pro subscription (via Claude Code)'}")
-    return Brain() if mode == "api" else ProBrain()
+    return Brain(web=WEB_LOOKUP) if mode == "api" else ProBrain(web=WEB_LOOKUP)
 
 
 # --------------------------------------------------------------------------
@@ -1119,25 +1241,58 @@ class Finder:
                 if not pid.value or pid.value == os.getpid():
                     return []
                 cr = ia.CreateCacheRequest()
-                for prop in (30005, 30001, 30003, 30022):     # name, rectangle, type, offscreen
+                for prop in (30005, 30001, 30003, 30022, 30013):  # name, rectangle, type, offscreen, help text
                     cr.AddProperty(prop)
                 tops = ia.GetRootElement().FindAllBuildCache(2, ia.CreatePropertyCondition(30002, pid.value), cr)
-                every = ia.CreateAndCondition(ia.CreateNotCondition(ia.CreatePropertyCondition(30005, "")),
-                                              ia.CreatePropertyCondition(30022, False))   # named + on screen
+                labelled = ia.CreateOrCondition(ia.CreateNotCondition(ia.CreatePropertyCondition(30005, "")),
+                                                ia.CreateNotCondition(ia.CreatePropertyCondition(30013, "")))
+                every = ia.CreateAndCondition(labelled, ia.CreatePropertyCondition(30022, False))  # named/tooltip + on screen
                 for i in range(tops.Length):
-                    arr = tops.GetElement(i).FindAllBuildCache(4, every, cr)
+                    try:
+                        arr = tops.GetElement(i).FindAllBuildCache(4, every, cr)
+                    except Exception:
+                        continue                  # a popup that just closed: skip it, keep the rest
                     for j in range(arr.Length):
                         e = arr.GetElement(j)
-                        name = e.CachedName
-                        if not name or e.CachedIsOffscreen:
+                        if e.CachedIsOffscreen:
+                            continue
+                        name, tip = e.CachedName, ""
+                        if not name:                      # an icon without a caption: use its tooltip
+                            try:
+                                name = tip = " ".join((e.CachedHelpText or "").split())[:80]
+                            except Exception:
+                                name = ""
+                            if _junk_tip(name):
+                                name = ""
+                        if not name:
                             continue
                         r = e.CachedBoundingRectangle
                         if r.right - r.left < 6 or r.bottom - r.top < 6:
                             continue
-                        out.append((_norm(name), e.CachedControlType, (r.left, r.top, r.right, r.bottom)))
+                        item = (_norm(name), e.CachedControlType, (r.left, r.top, r.right, r.bottom), name)
+                        out.append(item + ("tip",) if tip else item)
         except Exception as ex:
             log(f"  (screen reader error: {ex.__class__.__name__})")
         return out
+
+    def element_at(self, x, y):
+        """(name, kind, program) of the control under screen point x,y - for 'remember'."""
+        def job():
+            import uiautomation as auto
+            c = auto.ControlFromPoint(x, y)
+            for _ in range(3):                    # an unnamed inner part: use its named button/item
+                if c is None:
+                    return None
+                name = (c.Name or "").strip()
+                if not name and not _junk_tip((c.HelpText or "").strip()):
+                    name = (c.HelpText or "").strip()
+                if name:
+                    return " ".join(name.split())[:80], c.ControlType, _proc_name(c.ProcessId)
+                if c.ControlType in (auto.ControlType.PaneControl, auto.ControlType.WindowControl):
+                    break
+                c = c.GetParentControl()
+            return "", (c.ControlType if c else 0), _proc_name(c.ProcessId) if c else ""
+        return self._run(job, 2)
 
     @staticmethod
     def find(elems, target, kind, mon, near=None, max_dist=None):
@@ -1147,7 +1302,7 @@ class Finder:
             return None
         types = UIA_KINDS.get(kind, ())
         best = None
-        for n, ct, (l, t, r, b) in elems:
+        for n, ct, (l, t, r, b), *_ in elems:
             if n == want:
                 score = 10
             elif n.startswith(want) or (len(want) >= 4 and want in n):
@@ -1171,6 +1326,34 @@ class Finder:
             if best is None or score > best[0]:
                 best = (score, round(cx), round(cy))
         return (best[1], best[2]) if best else None
+
+
+UIA_NAMES = {50000: "button", 50031: "split button", 50011: "menu item", 50010: "menu", 50024: "tree item",
+             50019: "tab", 50004: "field", 50003: "dropdown", 50007: "list item", 50002: "checkbox",
+             50013: "radio", 50020: "text", 50005: "link", 50029: "cell", 50034: "header item"}
+
+
+def elements_text(elems, mon, scale, limit=220):
+    """The SCREEN ELEMENTS block for Claude: real control names + centers in screenshot pixels."""
+    seen, rows = set(), []
+    for _n, ct, (l, t, r, b), *raw in elems:
+        name = " ".join((raw[0] if raw else _n).split())[:60]
+        cx, cy = (l + r) / 2 - mon["left"], (t + b) / 2 - mon["top"]
+        if not name or not (0 <= cx < mon["width"] and 0 <= cy < mon["height"]):
+            continue
+        x, y = round(cx * scale), round(cy * scale)
+        key = (name.lower(), x // 8, y // 8)
+        if key in seen:
+            continue
+        seen.add(key)
+        kind = "icon (tooltip)" if raw[1:] == ["tip"] else UIA_NAMES.get(ct, "other")
+        rows.append((ct == 50020, y, x, f"{name} | {kind} | {x},{y}"))
+    if not rows:
+        return ""
+    rows.sort(key=lambda r: (r[0], r[1], r[2]))     # controls first, plain text labels last
+    rows = rows[:limit]
+    rows.sort(key=lambda r: (r[1], r[2]))           # then top-to-bottom, left-to-right
+    return "SCREEN ELEMENTS (text | kind | x,y in screenshot pixels):\n" + "\n".join(r[3] for r in rows) + "\n\n"
 
 
 def _verb(label):
@@ -1217,7 +1400,28 @@ def foreground_app():
         hwnd = ctypes.windll.user32.GetForegroundWindow()
         pid = ctypes.c_ulong()
         ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid.value)   # query limited information
+        return _proc_name(pid.value)
+    except Exception:
+        return ""
+
+
+# UIA control type -> the plan's "kind" words (for paths you teach with 'remember')
+UIA_KINDS_BACK = {50000: "button", 50031: "button", 50011: "menu item", 50024: "tree item", 50019: "tab",
+                  50004: "field", 50003: "field", 50007: "list item", 50002: "checkbox"}
+CONSOLES = {"cmd.exe", "conhost.exe", "windowsterminal.exe", "openconsole.exe", "python.exe", "py.exe",
+            "powershell.exe", "pwsh.exe", ""}
+
+
+def _junk_tip(text):
+    """Help text that is really an internal class name ('ControlPane'), not a tooltip."""
+    import re
+    return bool(re.fullmatch(r"[A-Za-z_.]*[a-z][A-Z][A-Za-z_.]*", text or ""))
+
+
+def _proc_name(pid):
+    """File name of a process id, e.g. 'advancedesign.exe' ('' if unknown)."""
+    try:
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)   # query limited information
         if not h:
             return ""
         try:
@@ -1253,36 +1457,60 @@ class Memory:
         import re
         return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2 and w not in cls.STOP}
 
-    def save(self, app, task, plan):
-        if not task or not plan:
+    def save_failure(self, app, task, step, note=""):
+        """A step the user marked WRONG (F10) for this task: don't suggest it again."""
+        if not task or not step:
             return
-        steps = [{"label": s["label"], "target": s["target"], "kind": s["kind"]} for s in plan]
-        self.items = [i for i in self.items if not (i["app"] == app and i["task"] == task)]
-        self.items.append({"app": app, "task": task, "steps": steps})
-        self.items = self.items[-200:]
+        self.items.append({"app": app, "task": task, "failed": True, "note": note,
+                           "steps": [{"label": step["label"], "target": step.get("target", ""),
+                                      "kind": step.get("kind", "other")}]})
+        self._write()
+
+    def _write(self):
+        self.items = self.items[-300:]
         try:
             with open(self.FILE, "w", encoding="utf-8") as f:
                 json.dump(self.items, f, indent=1)
         except OSError as e:
             log(f"  (couldn't save learned path: {e})")
 
-    def hint(self, app, question):
-        """Text with up to 3 earlier paths in this program that look like this question."""
+    def save(self, app, task, plan, taught=False):
+        if not task or not plan:
+            return
+        steps = [{"label": s["label"], "target": s["target"], "kind": s["kind"]} for s in plan]
+        self.items = [i for i in self.items if not (i["app"] == app and i["task"] == task and not i.get("failed"))]
+        item = {"app": app, "task": task, "steps": steps}
+        if taught:
+            item["taught"] = True            # the user showed this path themselves: fully trusted
+        self.items.append(item)
+        self._write()
+
+    def hint(self, app, question, worked=True):
+        """Earlier paths in this program for similar questions: up to 3 that WORKED (unless
+        worked=False) and up to 6 steps the user marked WRONG."""
         want = self._words(question)
-        scored = []
+        good, bad = [], []
         for i in self.items:
             if i["app"] != app:
                 continue
             common = len(want & self._words(i["task"]))
             if common >= 2 or (common and len(want) <= 2):
-                scored.append((common, i))
-        scored.sort(key=lambda t: -t[0])
-        if not scored:
-            return ""
-        lines = ["\n\nPaths that WORKED before in this program (the user finished them; reuse if they fit):"]
-        for _, i in scored[:3]:
-            path = " > ".join(f"{s['label']} [{s['target']}]" for s in i["steps"])
-            lines.append(f'- "{i["task"]}": {path}')
+                (bad if i.get("failed") else good).append((common, i))
+        good.sort(key=lambda t: -t[0])
+        bad.sort(key=lambda t: -t[0])
+        lines = []
+        if worked and good:
+            lines.append("\n\nPaths that WORKED before in this program (the user finished them; reuse if they fit):")
+            good.sort(key=lambda c: (not c[1].get("taught"), -c[0]))   # taught paths first
+            for _, i in good[:3]:
+                path = " > ".join(f"{s['label']} [{s['target']}]" for s in i["steps"])
+                who = " (SHOWN BY THE USER - follow it exactly)" if i.get("taught") else ""
+                lines.append(f'- "{i["task"]}"{who}: {path}')
+        if bad:
+            lines.append("\n\nSteps that did NOT work before for similar goals (user pressed WRONG) - don't suggest them again:")
+            for _, i in bad[:6]:
+                st = i["steps"][0]
+                lines.append(f'- "{i["task"]}": {st["label"]} [{st["target"]}]' + (f' ({i["note"]})' if i.get("note") else ""))
         return "\n".join(lines)
 
 
@@ -1299,6 +1527,7 @@ class App:
         self.mon = current_monitor()
         self.brain = None if demo else make_brain()
         self.checker = make_brain(checker=True) if (self.brain and CHECK_CLICKS) else None
+        self.expert = make_brain(expert=True) if self.brain else None
         self.check_seq = 0             # newest after-click check (older ones give way)
         self.events = []               # recent happenings, sent to Claude as its memory
         self.lock = threading.Lock()
@@ -1318,6 +1547,8 @@ class App:
         self.task, self.task_app = "", ""
         self.offer = ""                # next task Claude suggested when this one finished
         self.tutorial = "--tutorial" in sys.argv   # F1: explain + click for you
+        self.pending_q = ""            # a question Claude asked you; your next words answer it
+        self.teach = None              # 'remember ...': recording your own clicks as a path
         self.root.after(50, self._pump)
 
     # ---- thread helpers ----
@@ -1485,7 +1716,7 @@ class App:
                 q = (f"Step \"{s['label']}\" is being shown to me now. The step after it, \"{n['label']}\", "
                      f"can't be found on the current screen (\"{n['target']}\" isn't there). Look at this "
                      f"screenshot and return the plan from \"{s['label']}\" (as step 1) to the end of the task.")
-                data = self.brain.ask(self._context() + q, png, size)
+                data = self.brain.ask(self._context() + elements_text(elems, self.mon, scale) + q, png, size)
                 steps = data.get("steps") or []
                 if gen != self.plan_gen or not steps:
                     return
@@ -1507,6 +1738,10 @@ class App:
 
     # ---- your click on the circle ----
     def on_click(self, x, y, button, pressed):
+        if pressed and self.teach is not None:
+            right = "right" in str(button).lower()
+            threading.Thread(target=self._record_click, args=(x, y, right, time.time()), daemon=True).start()
+            return
         if not pressed or time.time() < self.ignore_clicks_until:
             return
         with self.lock:
@@ -1517,6 +1752,84 @@ class App:
             if (s["x"] - mx) ** 2 + (s["y"] - my) ** 2 > CLICK_RADIUS ** 2:
                 return                           # not there: ignore
             self._accept(self.cur, typed=False)
+
+    # ---- 'remember': you show the path, it is saved as verified ----
+    def start_teach(self, task):
+        task = task.strip(" .:-")
+        if not task:
+            return log("  (say what you're about to show, e.g. 'remember how to create a level')")
+        self.speaker.stop()
+        self._stop_steps()
+        self.pending_q = ""
+        self.teach = {"task": task, "app": "", "steps": [], "last": None}
+        self._note(f"user started teaching: {task}")
+        log(f"  ● Recording your clicks for: {task}   (type or say 'stop' when finished)")
+        mon = current_monitor()
+        self.on_ui(lambda: self.overlay.status_only(
+            mon, f"● Recording your clicks for:\n{task}\n(say or type 'stop' when finished)"))
+        self.speaker.say("Okay, show me. Say stop when you're done.")
+
+    def _record_click(self, x, y, right, t):
+        try:
+            got = self.finder.element_at(x, y)
+        except Exception as e:
+            return log(f"  (couldn't read that click: {e!r})")
+        teach = self.teach
+        if teach is None or not got:
+            return
+        name, ct, proc = got
+        if proc.lower() in CONSOLES:
+            return                                  # clicks in this window / terminals don't count
+        if not name:
+            return log("  (that click had no readable name - skipped; try clicking the text of the item)")
+        kind = UIA_KINDS_BACK.get(ct, "other")
+        with self.lock:
+            last = teach["last"]
+            teach["last"] = (name, t)
+            if last and last[0] == name and t - last[1] < 0.45 and teach["steps"]:
+                teach["steps"][-1]["label"] = f"Double-click {name}"
+                return log(f"   ● (double-click) {name}")
+            if not teach["app"]:
+                teach["app"] = proc
+            teach["steps"].append({"label": f"{'Right-click' if right else 'Click'} {name}",
+                                   "target": name, "kind": kind})
+            n = len(teach["steps"])
+        log(f"   ● {n}. {'Right-click' if right else 'Click'} {name}   ({kind}, {proc})")
+        mon = current_monitor()
+        self.on_ui(lambda: self.overlay.status_only(
+            mon, f"● Recording: {teach['task']}\n{n} step{'s' if n > 1 else ''} - last: {name}"))
+
+    def stop_teach(self):
+        teach, self.teach = self.teach, None
+        if not teach:
+            return
+        steps = teach["steps"]
+        if not steps:
+            log("  (stopped - no clicks recorded)")
+            self.on_ui(self.overlay.hide)
+            return self.speaker.say("Stopped. I didn't record any clicks.")
+        self.memory.save(teach["app"], teach["task"], steps, taught=True)
+        self._note(f"user taught '{teach['task']}' in {teach['app']}: " + " > ".join(s["target"] for s in steps))
+        log(f"  ✓ Saved {len(steps)} steps for '{teach['task']}' ({teach['app']}) - I'll use them next time.")
+        mon = current_monitor()
+        self.on_ui(lambda: self.overlay.status_only(mon, f"✓ Saved {len(steps)} steps"))
+        self.speaker.say(f"Got it. Saved {len(steps)} steps.",
+                         on_done=lambda: threading.Timer(2, lambda: self.on_ui(self.overlay.hide)).start())
+
+    def _command(self, text):
+        """'remember ...' / 'stop' - True if the words were a command, not a question."""
+        low = text.lower().strip(" .!?")
+        if self.teach is not None:
+            if low in ("stop", "done", "finished", "stop recording", "that's it", "thats it", "i'm done", "im done"):
+                self.stop_teach()
+                return True
+            return False
+        if low.startswith("remember"):
+            import re
+            task = re.sub(r"^remember\s+(this\s*[:,-]?\s*)?(how\s+to\s+)?", "", text.strip(), flags=re.I)
+            self.start_teach(task)
+            return True
+        return False
 
     def _accept(self, i, typed):
         """Called with the lock held: step i is done."""
@@ -1553,7 +1866,7 @@ class App:
             png2, scale, size = encode(after)
             elems = self.finder.snapshot()
             s = self.plan[i]
-            q = (self._context() +
+            q = (self._context() + elements_text(elems, mon, scale) +
                  f"I just clicked step {i + 1}: \"{s['label']}\" (target: \"{s['target']}\"). "
                  f"Image 1 = screen when I clicked, image 2 = {CHECK_DELAY:g} s later. "
                  "Did it work, and can the rest of the plan still work from image 2?")
@@ -1769,6 +2082,8 @@ class App:
             self.on_ui(self.overlay.hide)
             return
         log(f"You: {text}")
+        if self._command(text):
+            return
         self.ask(text, shown=f"“{text}”")
 
     def next_step(self):
@@ -1784,24 +2099,32 @@ class App:
             k = self.cur if self.cur is not None else max(
                 [n for n, p in enumerate(self.plan) if p.get("done")], default=None)
             about = f' about step {k + 1} "{self.plan[k]["label"]}"' if k is not None and k < len(self.plan) else ""
+            bad = dict(self.plan[k]) if k is not None and k < len(self.plan) else None
         self._note(f"user pressed F10 = WRONG{about}")
+        if bad:
+            self.memory.save_failure(self.task_app, self.task, bad)
         self.ask("That was WRONG - it didn't do what I wanted. Look at the new screenshot and "
-                 "suggest a different way. Don't repeat the same step.", keep_task=True)
+                 "suggest a different way. Don't repeat the same step.", keep_task=True, expert=True)
 
     def clear(self):
         self.speaker.stop()
         self._stop_steps()
         self.on_ui(self.overlay.hide)
 
-    def ask(self, question, shown=None, keep_task=False):
+    def ask(self, question, shown=None, keep_task=False, expert=False):
         if self.busy:
             log("  (still working on the last one)")
             return
         self.busy = True
-        threading.Thread(target=self._ask, args=(question, shown, keep_task), daemon=True).start()
+        threading.Thread(target=self._ask, args=(question, shown, keep_task, expert), daemon=True).start()
 
-    def _ask(self, question, shown=None, keep_task=False):
+    def _ask(self, question, shown=None, keep_task=False, expert=False):
         try:
+            if self.pending_q and not keep_task:      # this is the answer to Claude's question
+                q, self.pending_q = self.pending_q, ""
+                self._note(f"user answered: {question}")
+                self.task = f"{self.task} ({question})" if self.task else question
+                question, keep_task = f'My answer to your question "{q}": {question}. Now plan the task.', True
             # memory for Claude, built BEFORE the old steps are cleared
             if not keep_task:
                 self.task, self.task_app, self.offer = question, foreground_app(), ""
@@ -1814,15 +2137,22 @@ class App:
             if not self.overlay.invisible_to_capture:
                 self.on_ui(self.overlay.hide, wait=True)   # don't photograph our own pointers
                 time.sleep(0.12)
-            png, scale, size = capture(mon)
+            img = grab(mon)
+            png, scale, size = encode(img)
             snap, got = {}, threading.Event()       # read the buttons while Claude thinks
             threading.Thread(target=lambda: (snap.update(e=self.finder.snapshot()), got.set()), daemon=True).start()
 
             def elems():
                 got.wait(4)
                 return snap.get("e", [])
-            hint = self.memory.hint(self.task_app, question) if not keep_task else ""
-            status = (shown + "\n" if shown else "") + "Thinking..."
+            hint = (self.memory.hint(self.task_app, question) if not keep_task
+                    else self.memory.hint(self.task_app, self.task, worked=False))
+            brain = self.expert if (expert and self.expert) else self.brain
+            if brain is self.expert:
+                log(f"   (asking {EXPERT_MODEL}, {EXPERT_EFFORT} effort, to think harder)")
+            crops = zoom_crops(img, mon, scale, around_cursor=brain is self.expert)   # small icons, sharp
+            del img
+            status = (shown + "\n" if shown else "") + ("Thinking harder..." if brain is self.expert else "Thinking...")
             self.on_ui(lambda: self.overlay.status_only(mon, status, thinking=True))
             gen = self.plan_gen
             with self.lock:
@@ -1870,7 +2200,21 @@ class App:
 
             tutor = ("\n(TUTORIAL MODE: I want to learn. Fill \"why\" for every step; I'll watch you do it.)"
                      if self.tutorial else "")
-            data = self.brain.ask(ctx + "NOW: " + question + hint + tutor, png, size, on_partial=on_partial)
+            screen = elements_text(snap.get("e", []) if got.wait(1.5) else [], mon, scale)   # real control names
+            looked = {"n": 0}
+
+            def on_tool(name):
+                looked["n"] += 1
+                log(f"   (looking it up in the online help: {name})")
+                if looked["n"] == 1:
+                    self.on_ui(lambda: self.overlay.set_status("Checking the program's help...", thinking=True))
+                    if not st["spoke"] and self.speaker.idle.is_set():
+                        self.speaker.say("Let me check the manual.")
+
+            zoom = (f"\n({len(crops)} ZOOM image(s) follow the screenshot.)" if crops else "")
+            data = brain.ask(ctx + screen + "NOW: " + question + hint + tutor + zoom,
+                             [png] + crops if crops else png, size, on_partial=on_partial, on_tool=on_tool)
+            self._save_doc_note(data.get("doc_note", ""))
             dt = time.time() - t0
             take(data.get("steps", []))
             with self.lock:
@@ -1892,6 +2236,12 @@ class App:
                 if st["spoke"]:
                     self.speaker.idle.wait(15)           # let the sentence finish before "Done"
                 self._finish()
+            elif data.get("ask_user") and say:
+                self.pending_q = say                     # your next words answer it
+                log("   (Claude asked you a question - answer with F9 or type it)")
+                self.on_ui(lambda: self.overlay.status_only(mon, say + "\n(hold F9 to answer)"))
+                if not st["spoke"]:
+                    self.speaker.say(say)
             else:
                 self.on_ui(lambda: self.overlay.status_only(mon, say) if say else self.overlay.hide())
                 hide_later = lambda: threading.Timer(
@@ -1907,6 +2257,25 @@ class App:
         finally:
             self.streaming = False
             self.busy = False
+
+    def _save_doc_note(self, note):
+        """A fact Claude confirmed in the program's online help -> knowledge/web_notes.md (used every time after)."""
+        note = " ".join((note or "").split())
+        if len(note) < 12:
+            return
+        path = os.path.join(HERE, "knowledge", "web_notes.md")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            old = open(path, encoding="utf-8").read() if os.path.exists(path) else \
+                "# Looked up automatically in the programs' online help\n\n"
+            if note.lower()[:60] in old.lower():
+                return
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(old.rstrip("\n") + f"\n- {note}\n")
+            self._note(f"verified from the docs: {note}")
+            log(f"   (saved to knowledge/web_notes.md: {note})")
+        except OSError as e:
+            log(f"  (couldn't save the doc note: {e})")
 
     def set_ai(self, what, value):
         """`model opus|sonnet|haiku|<full id>` or `effort low|medium|high` - takes effect at once."""
@@ -1947,10 +2316,12 @@ class App:
             if len(words) == 2 and words[0] in ("model", "effort"):
                 self.set_ai(*words)
                 continue
+            if line and self._command(line):
+                continue
             if line.lower() in ("new", "reset"):
                 self.brain.reset()
                 self.clear()
-                self.events, self.task, self.plan = [], "", []
+                self.events, self.task, self.plan, self.pending_q = [], "", [], ""
                 log("  (fresh start - previous task forgotten)")
                 continue
             if not line:
@@ -1979,6 +2350,9 @@ class App:
             mon = current_monitor()
             size = capture(mon)[2]
             threading.Thread(target=self.brain.prepare, args=(size,), daemon=True).start()
+            for b in (self.checker, self.expert):     # warm them up too, so the first check / F10 is quick
+                if hasattr(b, "prepare"):
+                    threading.Thread(target=b.prepare, args=(size,), daemon=True).start()
         threading.Thread(target=self.console_loop, daemon=True).start()
         self.root.mainloop()
         self.speaker.stop()

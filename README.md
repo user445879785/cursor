@@ -42,6 +42,7 @@ Double-click `run.bat`.
 | **F8** | Clear circles / stop the voice |
 | Type in the black window + Enter | Ask by typing instead |
 | `new` | Forget the current task, start a new one |
+| `remember how to <task>` (type or say with F9) | Teach it: do the task yourself, it records each button you click (by its real name). Then type or say `stop`. Saved as a trusted path. |
 | `model opus` / `model sonnet` / `model haiku` | Switch the AI model right away (memory is kept). Sonnet = default, Opus = smarter but slower, Haiku = fastest but weaker. |
 | `effort low` / `effort medium` / `effort high` | How long it thinks before answering (low = faster). |
 | `q` | Quit |
@@ -64,6 +65,30 @@ How a step goes:
 
 While it speaks, it works in the background: it finds the next button on screen, prepares
 the next lines of speech, and if the screen no longer matches the plan it re-plans.
+Smarter answers:
+- With every screenshot, Claude also gets the list of real buttons / menus / tree items
+  Windows reports for the app in front (exact names and positions), so it copies real
+  names instead of reading small text from the picture.
+- **F10 thinks harder:** the retry goes to Opus with high effort (~5-10 s instead of ~2 s).
+  Change with `GUIDE_EXPERT_MODEL` / `GUIDE_EXPERT_EFFORT` (e.g. `medium` = faster).
+- Every step you mark wrong with F10 is saved in `learned.json` as "did NOT work" for that
+  goal and program, and Claude is told not to suggest it again for similar questions.
+- **Looks it up instead of guessing:** for specialist programs (Advance Design, Robot,
+  ETABS...), when the steps are hidden in menus and no note covers them, Claude searches the
+  vendor's online help first (you hear "Let me check the manual"; ~10-15 s instead of ~3 s).
+  Facts the docs confirmed are added to `knowledge/web_notes.md` and used from then on.
+  `GUIDE_WEB=0` turns this off.
+- **Sharp zoom of small icons:** besides the screenshot, Claude gets enlarged, full-resolution
+  crops of the window's toolbar / ribbon (and, on F10, of the area around your mouse).
+  `GUIDE_ZOOM=0` turns this off.
+- **Tooltips:** icons without a caption are named by their tooltip / help text when the
+  program provides one.
+- **Asks when it's unclear:** for a request like "delete it", it asks one short question
+  ("the beam or the window?"). Answer with F9 or by typing; then it plans.
+- **Teach it (`remember ...`):** your own clicks become a path marked "shown by the user",
+  given to Claude first for similar questions. Only clicks are recorded, never what you type,
+  and clicks in the black window are ignored.
+
 Paths that worked are kept per app in `learned.json` (not uploaded) and given back to
 Claude the next time you ask something similar.
 
@@ -84,7 +109,9 @@ analysis. Add your own notes there; plain text is fine.
 - `GUIDE_WHISPER` = `tiny` / `base` (default) / `small` (better with accents, slower)
 - `GUIDE_VOICE` = `0` to turn spoken answers off
 - `GUIDE_KOKORO_VOICE` = local voice: `am_michael` (default), `am_adam`, `af_heart`, `bm_george`...
-- `GUIDE_KOKORO_SPEED` = local voice speed (default `1.05`)
+- `GUIDE_KOKORO_SPEED` = local voice speed (default `1.3`)
+- `GUIDE_WEB` = `1` (default) lets Claude search the program's online help; `0` = never
+- `GUIDE_ZOOM` = `1` (default) sends sharp crops of the toolbar; `0` = screenshot only
 - `GUIDE_TTS_VOICE` = online voice (only used if the local voice files are missing). Default `en-US-AndrewMultilingualNeural`;
   try `en-US-AvaMultilingualNeural`, `en-US-EmmaMultilingualNeural`, `en-GB-RyanNeural`
 - `GUIDE_TTS_RATE` = speaking speed, e.g. `+0%`, `+15%` (default `+5%`)
