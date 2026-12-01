@@ -19,8 +19,10 @@ when you ask something new.
    curl -L -o voices/voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
    ```
 3. That's it. One Claude Code process stays running in the background and gets each
-   screenshot directly, so answers take about 2–3 s. It's restarted every 8 answers
-   (or when you type `new`) so old screenshots don't use up your limit.
+   screenshot directly, so answers take about 2–3 s. It's restarted every 12 answers
+   (or when you type `new`) so old screenshots don't use up your limit. It doesn't forget
+   when that happens: every question carries a CONTEXT block the app keeps (your goal, the
+   plan with the steps done, and recent events: questions, answers, clicks, F10).
 
 **API mode (optional, faster, pay-per-use):** put an API key from
 https://console.anthropic.com in a file `api_key.txt` in this folder (it's in `.gitignore`).
@@ -45,10 +47,14 @@ Double-click `run.bat`.
 How a step goes:
 1. While Claude thinks, your cursor shows "thinking" with a seconds counter. Step 1 appears
    as soon as Claude has written it (~2 s), before the rest of the plan is done.
-2. While it speaks the step (just the button name), only the pointer moves: it glides from
-   the last step to the next one.
-3. When it stops speaking, the circle appears. Clicks before that are ignored, and so are
-   clicks away from the circle.
+2. The pointer glides to the step and the circle appears at once. Click it whenever you
+   like, even while it's still talking: the voice stops and it moves on. Clicks away from
+   the circle are ignored.
+3. After every click, a screenshot is taken at the click and another 1 s later. A second
+   Claude compares them in the background. If it looks fine, the plan goes on. If it sees a
+   problem (error message, wrong dialog, nothing happened), it says what went wrong and
+   replaces the rest of the plan. Turn this off with `GUIDE_CHECK=0` (it uses one extra
+   small Claude request per click). `GUIDE_CHECK_DELAY=1.5` waits longer before the 2nd shot.
 4. You click it: tick, then the next step. A faded dashed marker already shows the step
    after, and "Step 3 of 9" sits bottom-right.
 5. For a "Type ..." step, click the field, type, and press Enter to move on.

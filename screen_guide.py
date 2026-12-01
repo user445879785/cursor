@@ -44,7 +44,10 @@ VOICE_OUT = os.environ.get("GUIDE_VOICE", "1") != "0"      # 0 = no spoken answe
 TTS_VOICE = os.environ.get("GUIDE_TTS_VOICE", "en-US-AndrewMultilingualNeural")  # or en-US-AvaMultilingualNeural, en-GB-RyanNeural
 TTS_RATE = os.environ.get("GUIDE_TTS_RATE", "+5%")
 KOKORO_VOICE = os.environ.get("GUIDE_KOKORO_VOICE", "am_michael")  # local voice: am_michael, am_adam, af_heart, bm_george...
-KOKORO_SPEED = float(os.environ.get("GUIDE_KOKORO_SPEED", "1.05"))
+KOKORO_SPEED = float(os.environ.get("GUIDE_KOKORO_SPEED", "1.3"))
+CHECK_CLICKS = os.environ.get("GUIDE_CHECK", "1") != "0"   # 1 = look at the screen 1 s after each click, fix the plan if it went wrong
+CHECK_EFFORT = os.environ.get("GUIDE_CHECK_EFFORT", "low")  # the after-click check is quick: low effort
+CHECK_DELAY = float(os.environ.get("GUIDE_CHECK_DELAY", "1.0"))  # seconds after your click for the 2nd screenshot
 KEY_TALK, KEY_NEXT, KEY_CLEAR, KEY_DO, KEY_WRONG, KEY_TUTOR = "f9", "f7", "f8", "f6", "f10", "f1"
 CLICK_RADIUS = 45          # a click this close (px) to a circle counts as "clicked it"
 OVERLAY_SECONDS = 90        # circles disappear after this long
@@ -97,16 +100,23 @@ def current_monitor():
         return dict(mons[0])
 
 
+def grab(mon):
+    """Raw screenshot of one monitor (fast, ~30 ms; encode later with encode())."""
+    import mss
+    from PIL import Image
+    with (mss.MSS() if hasattr(mss, "MSS") else mss.mss()) as sct:
+        raw = sct.grab(mon)
+    return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+
 def capture(mon):
     """Screenshot of one monitor, downscaled for the model, with a light pixel ruler.
     Returns (png_bytes, scale) where real_px = model_px / scale."""
-    import mss
+    return encode(grab(mon))
+
+
+def encode(img):
     from PIL import Image, ImageDraw
-
-    with (mss.MSS() if hasattr(mss, "MSS") else mss.mss()) as sct:
-        raw = sct.grab(mon)
-    img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-
     w, h = img.size
     scale = min(1.0, (1_150_000 / (w * h)) ** 0.5, 1568 / max(w, h))
     if scale < 1.0:
@@ -412,7 +422,12 @@ right-click Structure and create a subsystem." No coordinates, no markdown.
 - If you are not sure which element it is, say so honestly and point to the most likely one.
 - Don't guess a procedure: if you don't really know how the software does it, say so instead of \
 sending them to a random button. Never invent buttons. If the software can't do it, say so.
-- If the user says your last step was wrong, don't repeat it; look again and try another way.
+- Every message starts with a CONTEXT block written by the app: the user's current goal, the \
+plan with the steps already done, and what happened recently (their questions, your answers, \
+their clicks, F10 = "that was wrong"). TRUST IT: it is your memory, even if earlier turns of this \
+conversation are missing. Never answer "I don't know what you wanted" when the goal is in CONTEXT.
+- If the user says your last step was wrong, don't repeat it; look again and try another way \
+toward the SAME goal from CONTEXT.
 - If the task is finished, set done=true and steps=[].
 - "next_task" = the logical next thing they will probably want after this task, as a short instruction in English (e.g. "Check the axial loads in the results table"), or "" if nothing obvious.
 - For typing, make the field its own step with the label "Type <exact text>", the field's label as target, and "text" = the EXACT characters to type (it is typed for them). Never a placeholder or description like "combination name" or "value": if the user didn't say what to type, choose a sensible real value yourself (e.g. a combination name like "ULS 1.35G+1.5Q", a level name like "Level 1"). "text" = "" for non-typing steps. "x","y" of a typing step = the center of the input box itself (not its label); for a grid/table cell, the center of that cell.
@@ -467,6 +482,27 @@ SCHEMA = {
 }
 
 
+CHECK_SYSTEM = SYSTEM + """
+
+YOUR JOB NOW IS DIFFERENT: you are the after-click checker. The user just clicked one step of \
+the plan. You get TWO screenshots: image 1 = the screen at the moment of the click, image 2 = about \
+one second later. Compare them and decide if the click did what that step was meant to do and the \
+rest of the plan can still work.
+- "ok" = true when everything is on track (the menu/dialog/selection appeared as expected, or the \
+step simply needs no visible change, or the app is visibly still loading). Then say="" and steps=[]. \
+Be quick; most clicks are fine.
+- "ok" = false ONLY for a real problem you can SEE in image 2: an error or warning message, a \
+different dialog than expected, the wrong item selected or opened, the click landed on the wrong \
+thing, or the next planned step clearly can't work on this screen. Then "say" = one short spoken \
+sentence naming the problem and the fix, and "steps" = the corrected REMAINING plan from the screen \
+in image 2 (coordinates in image 2's pixels), toward the same goal from CONTEXT.
+"""
+
+CHECK_SCHEMA = json.loads(json.dumps(SCHEMA))
+CHECK_SCHEMA["properties"]["ok"] = {"type": "boolean"}
+CHECK_SCHEMA["required"] = ["ok"] + CHECK_SCHEMA["required"]
+
+
 def _partial_plan(buf):
     """From the JSON Claude has written so far: the "say" text (once complete) and the
     steps that are already complete. Lets step 1 show before the whole plan is done."""
@@ -512,8 +548,16 @@ def _partial_plan(buf):
     return say, steps
 
 
+def _images(png):
+    """One screenshot (bytes) or several (list) -> image content blocks."""
+    return [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                          "data": base64.standard_b64encode(p).decode()}}
+            for p in (png if isinstance(png, (list, tuple)) else [png])]
+
+
 class Brain:
-    def __init__(self):
+    def __init__(self, system=None, schema=None, effort=None):
+        self.system, self.schema, self.effort = system or SYSTEM, schema or SCHEMA, effort or EFFORT
         import anthropic
         key_file = os.path.join(HERE, "api_key.txt")
         if not os.environ.get("ANTHROPIC_API_KEY") and os.path.exists(key_file):
@@ -526,9 +570,7 @@ class Brain:
 
     def ask(self, question, png, size, on_partial=None):
         W, H = size
-        img = {"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                            "data": base64.standard_b64encode(png).decode()}}
-        messages = self.history + [{"role": "user", "content": [img, {"type": "text", "text": question}]}]
+        messages = self.history + [{"role": "user", "content": _images(png) + [{"type": "text", "text": question}]}]
         a = self.anthropic
         try:
             resp = self.client.beta.messages.create(
@@ -536,9 +578,9 @@ class Brain:
                 max_tokens=16000,
                 betas=["server-side-fallback-2026-07-01"],
                 fallbacks="default",
-                system=SYSTEM.format(W=W, H=H),
-                output_config={"effort": EFFORT,
-                               "format": {"type": "json_schema", "schema": SCHEMA}},
+                system=self.system.format(W=W, H=H),
+                output_config={"effort": self.effort,
+                               "format": {"type": "json_schema", "schema": self.schema}},
                 messages=messages,
             )
         except a.AuthenticationError:
@@ -579,10 +621,12 @@ class ProBrain:
     The process is replaced after MAX_TURNS_PER_TASK answers or when you type `new`,
     so old screenshots don't pile up. A spare process is started ahead of time."""
 
-    MAX_TURNS_PER_TASK = 8
-
-    def __init__(self):
+    def __init__(self, system=None, schema=None, effort=None, max_turns=12):
         import shutil
+        self.system, self.schema, self.effort = system or SYSTEM, schema or SCHEMA, effort or EFFORT
+        # Restarted after this many answers so old screenshots don't pile up. Nothing is
+        # forgotten: every question carries the app's CONTEXT block (goal, plan, recent events).
+        self.MAX_TURNS_PER_TASK = max_turns
         self.exe = shutil.which("claude")
         if not self.exe:
             raise SystemExit("Claude Code ('claude') isn't installed or not on PATH.")
@@ -610,10 +654,10 @@ class ProBrain:
         W, H = size
         cmd = [self.exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                "--verbose", "--include-partial-messages",
-               "--system-prompt", SYSTEM.format(W=W, H=H),
+               "--system-prompt", self.system.format(W=W, H=H),
                "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
-               "--json-schema", json.dumps(SCHEMA),
-               "--effort", EFFORT]
+               "--json-schema", json.dumps(self.schema),
+               "--effort", self.effort]
         if CC_MODEL:
             cmd += ["--model", CC_MODEL]
         cmd += self.extra
@@ -657,10 +701,8 @@ class ProBrain:
                 self._kill(self.proc)
                 self.proc = None
             p = self._take_process(size)
-            msg = {"type": "user", "message": {"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                             "data": base64.standard_b64encode(png).decode()}},
-                {"type": "text", "text": question}]}}
+            msg = {"type": "user", "message": {"role": "user", "content":
+                   _images(png) + [{"type": "text", "text": question}]}}
             try:
                 p.stdin.write(json.dumps(msg) + "\n")
                 p.stdin.flush()
@@ -766,9 +808,12 @@ class ProBrain:
         self._kill(self.spare)
 
 
-def make_brain():
+def make_brain(checker=False):
     has_key = os.environ.get("ANTHROPIC_API_KEY") or os.path.exists(os.path.join(HERE, "api_key.txt"))
     mode = GUIDE_MODE or ("api" if has_key else "pro")
+    if checker:      # second, separate Claude for the after-click check, so it never blocks the main one
+        kw = dict(system=CHECK_SYSTEM, schema=CHECK_SCHEMA, effort=CHECK_EFFORT)
+        return Brain(**kw) if mode == "api" else ProBrain(max_turns=6, **kw)
     log(f"Mode: {'API key' if mode == 'api' else 'Claude Pro subscription (via Claude Code)'}")
     return Brain() if mode == "api" else ProBrain()
 
@@ -1236,6 +1281,9 @@ class App:
         self.busy = False
         self.mon = current_monitor()
         self.brain = None if demo else make_brain()
+        self.checker = make_brain(checker=True) if (self.brain and CHECK_CLICKS) else None
+        self.check_seq = 0             # newest after-click check (older ones give way)
+        self.events = []               # recent happenings, sent to Claude as its memory
         self.lock = threading.Lock()
         self.finder = Finder()
         self.memory = Memory()
@@ -1274,6 +1322,25 @@ class App:
             pass
         self.root.after(30, self._pump)
 
+    # ---- memory: what Claude is reminded of in every message ----
+    def _note(self, text):
+        self.events.append(f"[{time.strftime('%H:%M:%S')}] {text}")
+        self.events = self.events[-16:]
+
+    def _context(self, plan=None):
+        plan = self.plan if plan is None else plan
+        lines = ["CONTEXT (kept by the app - this is your memory of the session):",
+                 f"- User's current goal: {self.task or '(none yet)'}"]
+        if plan:
+            lines.append("- Current plan:")
+            for k, p in enumerate(plan):
+                mark = "done" if p.get("done") else ("SHOWN NOW" if k == self.cur else "todo")
+                lines.append(f"    {k + 1}. [{mark}] {p['label']}" + (f"  (target: {p['target']})" if p.get("target") else ""))
+        if self.events:
+            lines.append("- Recent events (oldest first):")
+            lines += [f"    {e}" for e in self.events]
+        return "\n".join(lines) + "\n\n"
+
     def _stop_steps(self):
         with self.lock:
             self.plan_gen += 1
@@ -1302,8 +1369,8 @@ class App:
     def _locate(self, i, elems=None):
         """Position of plan[i] on screen now, or None."""
         s = self.plan[i]
-        if self.shot_valid and s["xy"]:
-            return s["xy"]
+        if s["xy"] and (self.shot_valid or not _norm(s["target"])):
+            return s["xy"]                       # no text to search for (e.g. a point in the model view)
         if elems is None:
             elems = self.finder.snapshot()
         return Finder.find(elems, s["target"], s["kind"], self.mon)
@@ -1325,9 +1392,7 @@ class App:
             s = self.plan[i]
             s["x"], s["y"] = pos
         text = intro or self._line(s)
-        if not intro:
-            self.speaker.make(text)               # usually made already, in the background
-        seconds = min(self.speaker.length(text) or 1.2, 1.5)
+        seconds = 0.3                            # quick glide; you can click right away
         mon = self.mon
         start = self.overlay.tip
         if start is None:
@@ -1335,7 +1400,11 @@ class App:
             start = (cx - mon["left"], cy - mon["top"])
         cur = {"x": pos[0], "y": pos[1], "label": s["label"], "color": Overlay.STEP_COLORS[i % 3]}
         counter = self._counter(i)
-        self.on_ui(lambda: self.overlay.present(mon, cur, None, counter, start, seconds))
+        with self.lock:
+            if token == self.token:
+                self.armed = True                # your click counts at once, even while it talks
+        self.on_ui(lambda: (self.overlay.present(mon, cur, None, counter, start, seconds),
+                            self.overlay.arm()))
         self.speaker.say(text, on_done=lambda: self._arm(token))
         threading.Thread(target=self._look_ahead, args=(i, token, gen), daemon=True).start()
 
@@ -1396,7 +1465,7 @@ class App:
                 q = (f"Step \"{s['label']}\" is being shown to me now. The step after it, \"{n['label']}\", "
                      f"can't be found on the current screen (\"{n['target']}\" isn't there). Look at this "
                      f"screenshot and return the plan from \"{s['label']}\" (as step 1) to the end of the task.")
-                data = self.brain.ask(q, png, size)
+                data = self.brain.ask(self._context() + q, png, size)
                 steps = data.get("steps") or []
                 if gen != self.plan_gen or not steps:
                     return
@@ -1434,7 +1503,12 @@ class App:
         s = self.plan[i]
         s["done"], self.armed = True, False
         self.token += 1
+        self.speaker.stop()                      # you clicked: stop talking, move on
         self.speaker.tick()
+        self._note(f"user clicked step {i + 1}: {s['label']}")
+        if self.checker and _verb(s["label"]) != "type":
+            threading.Thread(target=self._check_after_click, args=(i, self.plan_gen, time.time()),
+                             daemon=True).start()
         self.on_ui(self.overlay.accepted)
         if s["changes_screen"]:
             self.shot_valid = False
@@ -1444,6 +1518,60 @@ class App:
             self.on_ui(lambda: self.overlay.set_status("Type it, then press Enter"))
             return
         threading.Thread(target=self._advance, args=(i, self.plan_gen), daemon=True).start()
+
+    # ---- after each click: screenshot now + 1 s later, a second Claude checks it in the background ----
+    def _check_after_click(self, i, gen, t_click):
+        self.check_seq += 1
+        seq, mon = self.check_seq, self.mon
+        try:
+            before = grab(mon)                   # the screen as you clicked
+            time.sleep(max(0.0, t_click + CHECK_DELAY - time.time()))
+            if gen != self.plan_gen or seq != self.check_seq:
+                return                           # plan replaced, or you already clicked again
+            after = grab(mon)                    # 1 s later
+            png1 = encode(before)[0]
+            png2, scale, size = encode(after)
+            elems = self.finder.snapshot()
+            s = self.plan[i]
+            q = (self._context() +
+                 f"I just clicked step {i + 1}: \"{s['label']}\" (target: \"{s['target']}\"). "
+                 f"Image 1 = screen when I clicked, image 2 = {CHECK_DELAY:g} s later. "
+                 "Did it work, and can the rest of the plan still work from image 2?")
+            t0 = time.time()
+            data = self.checker.ask(q, [png1, png2], size)
+            dt = time.time() - t0
+            if data.get("_err") or "ok" not in data:
+                log(f"   (after-click check didn't work: {data.get('say', '')})")
+                return
+            if data.get("ok"):
+                log(f"   (checked \"{s['label']}\": fine, {dt:.1f}s)")
+                return
+            say = (data.get("say") or "").strip()
+            log(f"   (after-click check, {dt:.1f}s: PROBLEM - {say})")
+            self._note(f"after-click check found a problem after step {i + 1}: {say}")
+            with self.lock:
+                stale = gen != self.plan_gen or self.busy or (self.cur is not None and self.cur > i + 1)
+            if stale:
+                return                           # you moved on fine, or asked something new
+            self._apply_fix(i, say, data.get("steps") or [], scale, elems, mon)
+        except Exception as e:
+            log(f"  (after-click check failed: {e!r})")
+
+    def _apply_fix(self, i, say, steps, scale, elems, mon):
+        """Replace the rest of the plan after step i with the checker's corrected steps."""
+        self._stop_steps()                       # drops the step that was about to show
+        self.speaker.stop()
+        new = [self._mk_step(st, scale, elems, mon) for st in steps[:12]]
+        with self.lock:
+            self.plan = self.plan[:i + 1] + new
+            self.shot_valid = True
+        for k, p in enumerate(new):
+            log(f"   {i + 2 + k}. {p['label']}")
+        pos = self._locate(i + 1, elems) if new else None
+        if pos:
+            return self._present(i + 1, pos, intro=say)
+        self.on_ui(lambda: self.overlay.status_only(mon, say or "Something went wrong - press F10"))
+        self.speaker.say(say)
 
     def on_enter(self, _event=None):
         with self.lock:
@@ -1493,6 +1621,7 @@ class App:
 
     def _finish(self):
         log("  All steps done.")
+        self._note("all steps of the plan were clicked (task looked finished)")
         with self.lock:
             self.cur = None
         self.memory.save(self.task_app, self.task, self.plan)
@@ -1631,6 +1760,11 @@ class App:
 
     def wrong(self):
         log("  (you pressed F10: that was wrong)")
+        with self.lock:
+            k = self.cur if self.cur is not None else max(
+                [n for n, p in enumerate(self.plan) if p.get("done")], default=None)
+            about = f' about step {k + 1} "{self.plan[k]["label"]}"' if k is not None and k < len(self.plan) else ""
+        self._note(f"user pressed F10 = WRONG{about}")
         self.ask("That was WRONG - it didn't do what I wanted. Look at the new screenshot and "
                  "suggest a different way. Don't repeat the same step.", keep_task=True)
 
@@ -1648,6 +1782,11 @@ class App:
 
     def _ask(self, question, shown=None, keep_task=False):
         try:
+            # memory for Claude, built BEFORE the old steps are cleared
+            if not keep_task:
+                self.task, self.task_app, self.offer = question, foreground_app(), ""
+                self._note(f"user asked (new goal): {question}")
+            ctx = self._context(plan=None if keep_task else [])
             self._stop_steps()
             self.speaker.stop()
             mon = current_monitor()
@@ -1662,8 +1801,6 @@ class App:
             def elems():
                 got.wait(4)
                 return snap.get("e", [])
-            if not keep_task:
-                self.task, self.task_app, self.offer = question, foreground_app(), ""
             hint = self.memory.hint(self.task_app, question) if not keep_task else ""
             status = (shown + "\n" if shown else "") + "Thinking..."
             self.on_ui(lambda: self.overlay.status_only(mon, status, thinking=True))
@@ -1702,13 +1839,15 @@ class App:
 
             tutor = ("\n(TUTORIAL MODE: I want to learn. Fill \"why\" for every step; I'll watch you do it.)"
                      if self.tutorial else "")
-            data = self.brain.ask(question + hint + tutor, png, size, on_partial=on_partial)
+            data = self.brain.ask(ctx + "NOW: " + question + hint + tutor, png, size, on_partial=on_partial)
             dt = time.time() - t0
             take(data.get("steps", []))
             with self.lock:
                 self.streaming = False
             say = data.get("say", "")
             self.offer = (data.get("next_task") or "").strip() or self.offer
+            if say:
+                self._note(f"Claude said: {say}")
             log(f"Claude ({dt:.1f}s, {data.get('_usage', '')}): {say}")
             for i, s in enumerate(self.plan, 1):
                 log(f"   {i}. {s['label']}" + ("" if s["xy"] else "   (found later)"))
@@ -1745,6 +1884,7 @@ class App:
             if line.lower() in ("new", "reset"):
                 self.brain.reset()
                 self.clear()
+                self.events, self.task, self.plan = [], "", []
                 log("  (fresh start - previous task forgotten)")
                 continue
             if not line:
