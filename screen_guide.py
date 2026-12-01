@@ -60,6 +60,32 @@ HISTORY_TURNS = 6           # how many earlier Q/A pairs Claude remembers (text 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+# The model / effort you last chose with `model ...` / `effort ...` - used again on the next start
+# (an environment variable like GUIDE_CC_MODEL still wins).
+PREFS_FILE = os.path.join(HERE, "prefs.json")
+
+
+def _load_prefs():
+    try:
+        with open(PREFS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_prefs():
+    try:
+        with open(PREFS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"cc_model": CC_MODEL, "model": MODEL, "effort": EFFORT}, f, indent=1)
+    except OSError:
+        pass
+
+
+_prefs = _load_prefs()
+for _env, _key in (("GUIDE_CC_MODEL", "cc_model"), ("GUIDE_MODEL", "model"), ("GUIDE_EFFORT", "effort")):
+    if _env not in os.environ and _prefs.get(_key):
+        globals()[{"cc_model": "CC_MODEL", "model": "MODEL", "effort": "EFFORT"}[_key]] = _prefs[_key]
+
 # quiet the Hugging Face download warnings (speech model)
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("HF_HUB_VERBOSITY", "error")
@@ -528,6 +554,10 @@ the picture is not: when a step's target is in that list, copy its text EXACTLY 
 x,y. Only use the screenshot for things not in the list (unnamed icons, the 3D/drawing view, canvas \
 points). Never invent a control name that is in neither the list nor the picture. Rows of kind \
 "icon (tooltip)" are icons without a caption, named by their tooltip / help text: use that text as target.
+- GREYED OUT controls (marked so in the list, or drawn faded / grey in the picture) are disabled: \
+clicking them does nothing. Never make a step that clicks one. First plan what enables it (select an \
+element in the model or tree, switch mode, close a dialog, fill a required field, run the analysis...), \
+then the control itself. If you can't tell what enables it, say so in "say" instead of guessing.
 - Every message starts with a CONTEXT block written by the app: the user's current goal, the \
 plan with the steps already done, and what happened recently (their questions, your answers, \
 their clicks, F10 = "that was wrong"). TRUST IT: it is your memory, even if earlier turns of this \
@@ -953,7 +983,8 @@ def make_brain(checker=False, expert=False):
         api_model = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}.get(EXPERT_MODEL, EXPERT_MODEL)
         return (Brain(effort=EXPERT_EFFORT, model=api_model, web=WEB_LOOKUP) if mode == "api"
                 else ProBrain(effort=EXPERT_EFFORT, model=EXPERT_MODEL, max_turns=6, web=WEB_LOOKUP))
-    log(f"Mode: {'API key' if mode == 'api' else 'Claude Pro subscription (via Claude Code)'}")
+    log(f"Mode: {'API key' if mode == 'api' else 'Claude Pro subscription (via Claude Code)'}"
+        f" - model: {MODEL if mode == 'api' else CC_MODEL}, effort: {EFFORT}")
     return Brain(web=WEB_LOOKUP) if mode == "api" else ProBrain(web=WEB_LOOKUP)
 
 
@@ -1241,7 +1272,7 @@ class Finder:
                 if not pid.value or pid.value == os.getpid():
                     return []
                 cr = ia.CreateCacheRequest()
-                for prop in (30005, 30001, 30003, 30022, 30013):  # name, rectangle, type, offscreen, help text
+                for prop in (30005, 30001, 30003, 30022, 30013, 30010):  # name, rect, type, offscreen, help, enabled
                     cr.AddProperty(prop)
                 tops = ia.GetRootElement().FindAllBuildCache(2, ia.CreatePropertyCondition(30002, pid.value), cr)
                 labelled = ia.CreateOrCondition(ia.CreateNotCondition(ia.CreatePropertyCondition(30005, "")),
@@ -1253,9 +1284,12 @@ class Finder:
                     except Exception:
                         continue                  # a popup that just closed: skip it, keep the rest
                     for j in range(arr.Length):
-                        e = arr.GetElement(j)
-                        if e.CachedIsOffscreen:
-                            continue
+                        try:
+                            e = arr.GetElement(j)
+                            if e.CachedIsOffscreen:
+                                continue
+                        except Exception:
+                            continue              # one element that vanished: skip just it
                         name, tip = e.CachedName, ""
                         if not name:                      # an icon without a caption: use its tooltip
                             try:
@@ -1269,8 +1303,13 @@ class Finder:
                         r = e.CachedBoundingRectangle
                         if r.right - r.left < 6 or r.bottom - r.top < 6:
                             continue
-                        item = (_norm(name), e.CachedControlType, (r.left, r.top, r.right, r.bottom), name)
-                        out.append(item + ("tip",) if tip else item)
+                        try:
+                            off = not e.CachedIsEnabled
+                        except Exception:
+                            off = False
+                        flags = ("tip " if tip else "") + ("off" if off else "")
+                        out.append((_norm(name), e.CachedControlType, (r.left, r.top, r.right, r.bottom), name,
+                                    flags.strip()))
         except Exception as ex:
             log(f"  (screen reader error: {ex.__class__.__name__})")
         return out
@@ -1294,15 +1333,26 @@ class Finder:
             return "", (c.ControlType if c else 0), _proc_name(c.ProcessId) if c else ""
         return self._run(job, 2)
 
+    def enabled_at(self, x, y):
+        """True / False = the control under screen point x,y is clickable / greyed out; None = can't tell."""
+        def job():
+            import uiautomation as auto
+            c = auto.ControlFromPoint(x, y)
+            if c is None or c.ProcessId == os.getpid():
+                return None                       # our own overlay is in the way
+            return bool(c.IsEnabled)
+        return self._run(job, 2)
+
     @staticmethod
-    def find(elems, target, kind, mon, near=None, max_dist=None):
-        """Center (monitor-relative) of the best element whose text matches target, or None."""
+    def find(elems, target, kind, mon, near=None, max_dist=None, info=None):
+        """Center (monitor-relative) of the best element whose text matches target, or None.
+        Greyed-out matches lose to clickable ones; info["off"] tells if the one chosen is greyed out."""
         want = _norm(target)
         if not want:
             return None
         types = UIA_KINDS.get(kind, ())
         best = None
-        for n, ct, (l, t, r, b), *_ in elems:
+        for n, ct, (l, t, r, b), *extra in elems:
             if n == want:
                 score = 10
             elif n.startswith(want) or (len(want) >= 4 and want in n):
@@ -1323,8 +1373,13 @@ class Finder:
                 score -= d / 100
             else:
                 score -= (r - l) * (b - t) / 1e5        # prefer the specific (small) element
+            off = len(extra) > 1 and "off" in extra[1]
+            if off:
+                score -= 2.5                             # a clickable twin wins
             if best is None or score > best[0]:
-                best = (score, round(cx), round(cy))
+                best = (score, round(cx), round(cy), off)
+        if info is not None:
+            info["off"] = bool(best and best[3])
         return (best[1], best[2]) if best else None
 
 
@@ -1346,8 +1401,10 @@ def elements_text(elems, mon, scale, limit=220):
         if key in seen:
             continue
         seen.add(key)
-        kind = "icon (tooltip)" if raw[1:] == ["tip"] else UIA_NAMES.get(ct, "other")
-        rows.append((ct == 50020, y, x, f"{name} | {kind} | {x},{y}"))
+        flags = raw[1] if len(raw) > 1 else ""
+        kind = "icon (tooltip)" if "tip" in flags else UIA_NAMES.get(ct, "other")
+        grey = " | GREYED OUT" if "off" in flags else ""
+        rows.append((ct == 50020, y, x, f"{name} | {kind} | {x},{y}{grey}"))
     if not rows:
         return ""
     rows.sort(key=lambda r: (r[0], r[1], r[2]))     # controls first, plain text labels last
@@ -1548,6 +1605,7 @@ class App:
         self.offer = ""                # next task Claude suggested when this one finished
         self.tutorial = "--tutorial" in sys.argv   # F1: explain + click for you
         self.pending_q = ""            # a question Claude asked you; your next words answer it
+        self.greyed = {}               # target -> times found greyed out (this task)
         self.teach = None              # 'remember ...': recording your own clicks as a path
         self.root.after(50, self._pump)
 
@@ -1658,6 +1716,60 @@ class App:
         else:
             self.speaker.say(text, on_done=lambda: self._arm(token))
         threading.Thread(target=self._look_ahead, args=(i, token, gen), daemon=True).start()
+        threading.Thread(target=self._check_enabled, args=(i, token, pos), daemon=True).start()
+
+    def _is_greyed(self, s, pos):
+        """True only if Windows says the step's control is disabled (False if clickable / unknown)."""
+        elems = self.finder.snapshot()
+        info = {}
+        if _norm(s["target"]) and Finder.find(elems, s["target"], s["kind"], self.mon,
+                                              near=pos, max_dist=60, info=info):
+            return info["off"]
+        got = self.finder.enabled_at(pos[0] + self.mon["left"], pos[1] + self.mon["top"])
+        return got is False
+
+    def _check_enabled(self, i, token, pos):
+        """Right after a circle appears: is that control greyed out? Then nothing would happen on
+        click, so say so and ask Claude what has to be done first."""
+        time.sleep(0.35)                          # the app may still be enabling it after your last click
+        s = self.plan[i] if i < len(self.plan) else None
+        if s is None or token != self.token or not self._is_greyed(s, pos):
+            return
+        time.sleep(0.6)                           # check again before saying anything
+        if token != self.token or not self._is_greyed(s, pos):
+            return
+        key = _norm(s["target"]) or f"{pos}"
+        tries = self.greyed.get(key, 0) + 1      # per task, so a re-plan can't loop on it
+        self.greyed[key] = tries
+        log(f'   ("{s["target"]}" is GREYED OUT - it can\'t be clicked yet)')
+        self._note(f'step {i + 1} "{s["label"]}": "{s["target"]}" is greyed out (disabled)')
+        with self.lock:
+            if token != self.token:
+                return
+            self.armed = False                    # a click there would do nothing
+        name = s["target"] or "That button"
+        if tries > 1 or not self.brain:
+            self.speaker.stop()
+            self.on_ui(lambda: self.overlay.set_status(
+                f"{name} is greyed out.\nDo what enables it, then press F7.", thinking=False))
+            return self.speaker.say(f"{name} is still greyed out. Do what enables it, then press F7.")
+        self.speaker.stop()
+        self.on_ui(lambda: self.overlay.set_status(f"{name} is greyed out - finding what enables it...",
+                                                   thinking=True))
+        self.speaker.say(f"{name} is greyed out. Let me see what's needed first.")
+        q = (f'Step "{s["label"]}" can\'t be done: "{s["target"]}" is GREYED OUT (disabled) on the screen now. '
+             f'Look at the new screenshot: what has to be done first to enable it (select something, switch '
+             f'mode, close a dialog, fill a field...)? Plan from there to the end of the task, '
+             f'without clicking anything that is greyed out.')
+
+        def later():
+            for _ in range(100):                  # wait until the current answer is finished
+                if not self.busy:
+                    break
+                time.sleep(0.1)
+            if token == self.token:
+                self.ask(q, keep_task=True)
+        threading.Thread(target=later, daemon=True).start()
 
     def _line(self, s):
         """What is said for a step: just the label; in tutorial mode also why."""
@@ -2127,6 +2239,7 @@ class App:
                 question, keep_task = f'My answer to your question "{q}": {question}. Now plan the task.', True
             # memory for Claude, built BEFORE the old steps are cleared
             if not keep_task:
+                self.greyed = {}
                 self.task, self.task_app, self.offer = question, foreground_app(), ""
                 self._note(f"user asked (new goal): {question}")
             ctx = self._context(plan=None if keep_task else [])
@@ -2300,7 +2413,9 @@ class App:
                     b.proc = b.spare = None
                 if b.size:
                     threading.Thread(target=b.prepare, args=(b.size,), daemon=True).start()
-        log(f"  (now using model: {CC_MODEL if isinstance(self.brain, ProBrain) else MODEL}, effort: {EFFORT})")
+        save_prefs()                             # remembered for the next start
+        log(f"  (now using model: {CC_MODEL if isinstance(self.brain, ProBrain) else MODEL}, effort: {EFFORT}"
+            " - saved for next time)")
 
     # ---- typed input ----
     def console_loop(self):

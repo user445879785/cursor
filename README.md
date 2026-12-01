@@ -45,6 +45,7 @@ Double-click `run.bat`.
 | `remember how to <task>` (type or say with F9) | Teach it: do the task yourself, it records each button you click (by its real name). Then type or say `stop`. Saved as a trusted path. |
 | `model opus` / `model sonnet` / `model haiku` | Switch the AI model right away (memory is kept). Sonnet = default, Opus = smarter but slower, Haiku = fastest but weaker. |
 | `effort low` / `effort medium` / `effort high` | How long it thinks before answering (low = faster). |
+| | The model and effort you pick are saved (`prefs.json`) and used again next time you open it. |
 | `q` | Quit |
 
 How a step goes:
@@ -81,6 +82,11 @@ Smarter answers:
 - **Sharp zoom of small icons:** besides the screenshot, Claude gets enlarged, full-resolution
   crops of the window's toolbar / ribbon (and, on F10, of the area around your mouse).
   `GUIDE_ZOOM=0` turns this off.
+- **Greyed-out buttons:** Windows tells it which controls are disabled. Claude is told never
+  to send you to one and to plan what enables it first (select an element, switch mode...).
+  If a circle still lands on a greyed-out button, it says so within a second, removes the
+  circle and asks Claude what has to be done first. If it's still greyed after that, it tells
+  you to enable it and press F7.
 - **Tooltips:** icons without a caption are named by their tooltip / help text when the
   program provides one.
 - **Asks when it's unclear:** for a request like "delete it", it asks one short question
